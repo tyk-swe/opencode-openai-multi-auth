@@ -1,7 +1,3 @@
-export { AccountManager } from "./manager.js";
-export type {
-  ManagedAccount,
-  AccountsStorage,
-  MultiAccountConfig,
-} from "./types.js";
-export { DEFAULT_MULTI_ACCOUNT_CONFIG } from "./types.js";
+export * from "./types.js";
+export * from "./selector.js";
+export * from "./manager.js";

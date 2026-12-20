@@ -1,151 +1,59 @@
-import { describe, it, expect } from 'vitest';
-import { getModelConfig, getReasoningConfig } from '../lib/request/request-transformer.js';
-import type { UserConfig } from '../lib/types.js';
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { clampReservePercent, loadPluginConfig, savePluginConfigPatch } from "../lib/config.js";
 
-describe('Configuration Parsing', () => {
-	const providerConfig = {
-		options: {
-			reasoningEffort: 'medium' as const,
-			reasoningSummary: 'auto' as const,
-			textVerbosity: 'medium' as const,
-		},
-		models: {
-			'gpt-5-codex': {
-				options: {
-					reasoningSummary: 'concise' as const,
-				},
-			},
-			'gpt-5': {
-				options: {
-					reasoningEffort: 'high' as const,
-				},
-			},
-		},
-	};
+describe("loadPluginConfig (precedence: env > options > file > defaults)", () => {
+  let tempDir: string;
+  let configFile: string;
 
-	const userConfig: UserConfig = {
-		global: providerConfig.options || {},
-		models: providerConfig.models || {},
-	};
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "cfg-test-"));
+    configFile = join(tempDir, "config.json");
+  });
 
-	describe('getModelConfig', () => {
-		it('should merge global and model-specific config for gpt-5-codex', () => {
-			const codexConfig = getModelConfig('gpt-5-codex', userConfig);
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
 
-			expect(codexConfig.reasoningEffort).toBe('medium'); // from global
-			expect(codexConfig.reasoningSummary).toBe('concise'); // from model override
-			expect(codexConfig.textVerbosity).toBe('medium'); // from global
-		});
+  it("defaults to fill-first with 3% reserve", () => {
+    const cfg = loadPluginConfig({}, { OPENCODE_OPENAI_CONFIG: configFile });
+    expect(cfg.accountSelectionStrategy).toBe("fill-first");
+    expect(cfg.reserveQuotaPercent).toBe(3);
+  });
 
-		it('should merge global and model-specific config for gpt-5', () => {
-			const gpt5Config = getModelConfig('gpt-5', userConfig);
+  it("applies precedence env > options > file", () => {
+    writeFileSync(configFile, JSON.stringify({ strategy: "round-robin", reserveQuotaPercent: 10 }));
 
-			expect(gpt5Config.reasoningEffort).toBe('high'); // from model override
-			expect(gpt5Config.reasoningSummary).toBe('auto'); // from global
-			expect(gpt5Config.textVerbosity).toBe('medium'); // from global
-		});
+    const fromFile = loadPluginConfig({}, { OPENCODE_OPENAI_CONFIG: configFile });
+    expect(fromFile.accountSelectionStrategy).toBe("round-robin");
+    expect(fromFile.reserveQuotaPercent).toBe(10);
 
-		it('should return empty config when no config provided', () => {
-			const emptyConfig = getModelConfig('gpt-5-codex', { global: {}, models: {} });
+    const fromOpts = loadPluginConfig(
+      { strategy: "hybrid", reserveQuotaPercent: 5 },
+      { OPENCODE_OPENAI_CONFIG: configFile },
+    );
+    expect(fromOpts.accountSelectionStrategy).toBe("hybrid");
+    expect(fromOpts.reserveQuotaPercent).toBe(5);
 
-			expect(emptyConfig).toEqual({});
-		});
-	});
+    const fromEnv = loadPluginConfig(
+      { strategy: "hybrid", reserveQuotaPercent: 5 },
+      {
+        OPENCODE_OPENAI_CONFIG: configFile,
+        OPENCODE_OPENAI_STRATEGY: "sticky",
+        OPENCODE_OPENAI_RESERVE_PERCENT: "2",
+      },
+    );
+    expect(fromEnv.accountSelectionStrategy).toBe("sticky");
+    expect(fromEnv.reserveQuotaPercent).toBe(2);
+  });
 
-		describe('getReasoningConfig', () => {
-			it('should use user settings from merged config for gpt-5-codex', () => {
-				const codexConfig = getModelConfig('gpt-5-codex', userConfig);
-				const reasoningConfig = getReasoningConfig('gpt-5-codex', codexConfig);
-
-			expect(reasoningConfig.effort).toBe('medium');
-			expect(reasoningConfig.summary).toBe('concise');
-		});
-
-		it('should return defaults when no config provided', () => {
-			const emptyConfig = getModelConfig('gpt-5-codex', { global: {}, models: {} });
-			const defaultReasoning = getReasoningConfig('gpt-5-codex', emptyConfig);
-
-			expect(defaultReasoning.effort).toBe('medium');
-			expect(defaultReasoning.summary).toBe('auto');
-		});
-
-		it('should normalize lightweight defaults to low effort (nano/mini)', () => {
-			const nanoReasoning = getReasoningConfig('gpt-5-nano', {});
-
-			expect(nanoReasoning.effort).toBe('low');
-			expect(nanoReasoning.summary).toBe('auto');
-		});
-
-		it('should normalize "minimal" to "low" for gpt-5-codex', () => {
-			const codexMinimalConfig = { reasoningEffort: 'minimal' as const };
-			const codexMinimalReasoning = getReasoningConfig('gpt-5-codex', codexMinimalConfig);
-
-			expect(codexMinimalReasoning.effort).toBe('low');
-			expect(codexMinimalReasoning.summary).toBe('auto');
-		});
-
-		it('should normalize "minimal" effort for non-codex models', () => {
-			const gpt5MinimalConfig = { reasoningEffort: 'minimal' as const };
-			const gpt5MinimalReasoning = getReasoningConfig('gpt-5', gpt5MinimalConfig);
-
-			expect(gpt5MinimalReasoning.effort).toBe('low');
-		});
-
-		it('should handle high effort setting', () => {
-			const highConfig = { reasoningEffort: 'high' as const };
-			const highReasoning = getReasoningConfig('gpt-5', highConfig);
-
-			expect(highReasoning.effort).toBe('high');
-			expect(highReasoning.summary).toBe('auto');
-		});
-
-			it('should respect custom summary setting', () => {
-				const detailedConfig = { reasoningSummary: 'detailed' as const };
-				const detailedReasoning = getReasoningConfig('gpt-5-codex', detailedConfig);
-
-				expect(detailedReasoning.summary).toBe('detailed');
-			});
-
-			it('should default codex-mini to medium effort', () => {
-				const codexMiniReasoning = getReasoningConfig('gpt-5-codex-mini', {});
-				expect(codexMiniReasoning.effort).toBe('medium');
-			});
-
-			it('should clamp codex-mini minimal/low to medium', () => {
-				const minimal = getReasoningConfig('gpt-5-codex-mini', {
-					reasoningEffort: 'minimal',
-				});
-				const low = getReasoningConfig('gpt-5-codex-mini-high', {
-					reasoningEffort: 'low',
-				});
-
-				expect(minimal.effort).toBe('medium');
-				expect(low.effort).toBe('medium');
-			});
-
-			it('should keep codex-mini high effort when requested', () => {
-				const high = getReasoningConfig('codex-mini-latest', {
-					reasoningEffort: 'high',
-				});
-				expect(high.effort).toBe('high');
-			});
-		});
-
-	describe('Model-specific behavior', () => {
-		it('should detect lightweight models correctly', () => {
-			const miniReasoning = getReasoningConfig('gpt-5-mini', {});
-			expect(miniReasoning.effort).toBe('low');
-		});
-
-		it('should detect codex models correctly', () => {
-			const codexConfig = { reasoningEffort: 'minimal' as const };
-			const codexReasoning = getReasoningConfig('gpt-5-codex', codexConfig);
-			expect(codexReasoning.effort).toBe('low'); // normalized
-		});
-
-		it('should handle standard gpt-5 model', () => {
-			const gpt5Reasoning = getReasoningConfig('gpt-5', {});
-			expect(gpt5Reasoning.effort).toBe('medium');
-		});
-	});
+  it("clamps reserve percent to [0, 50] and persists patches", () => {
+    expect(clampReservePercent(-5)).toBe(0);
+    expect(clampReservePercent(99)).toBe(50);
+    savePluginConfigPatch(configFile, { strategy: "fill-first", reserveQuotaPercent: 4 });
+    const saved = JSON.parse(readFileSync(configFile, "utf-8"));
+    expect(saved).toEqual({ strategy: "fill-first", reserveQuotaPercent: 4 });
+  });
 });

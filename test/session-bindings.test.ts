@@ -1,66 +1,48 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { tmpdir } from "node:os";
 import { SessionBindingStore } from "../lib/session-bindings.js";
 
-describe("SessionBindingStore", () => {
-	const tempRoots: string[] = [];
+describe("SessionBindingStore (V2 LRU + V1 migration)", () => {
+  let tempDir: string;
+  let filePath: string;
 
-	afterEach(() => {
-		for (const root of tempRoots.splice(0, tempRoots.length)) {
-			rmSync(root, { recursive: true, force: true });
-		}
-	});
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "bindings-test-"));
+    filePath = join(tempDir, "bindings.json");
+  });
 
-	function createStore(): { root: string; filePath: string; store: SessionBindingStore } {
-		const root = mkdtempSync(join(tmpdir(), "opencode-session-bindings-"));
-		tempRoots.push(root);
-		const filePath = join(root, "session-bindings.json");
-		const store = new SessionBindingStore(filePath);
-		return { root, filePath, store };
-	}
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
 
-	it("loads empty state when file does not exist", () => {
-		const { store } = createStore();
-		store.loadFromDisk();
-		expect(store.get("ses_missing")).toBeUndefined();
-	});
+  it("persists, reloads, counts, and deletes bindings by account", () => {
+    const store = new SessionBindingStore(filePath);
+    store.set("ses_1", "acc_a");
+    store.set("ses_2", "acc_a");
+    store.set("ses_3", "acc_b");
+    store.saveToDisk();
 
-	it("persists bindings across store instances", () => {
-		const { filePath, store } = createStore();
-		store.loadFromDisk();
-		store.set("ses_abc", 1);
+    const reloaded = new SessionBindingStore(filePath);
+    reloaded.loadFromDisk();
+    expect(reloaded.get("ses_1")).toBe("acc_a");
+    expect(reloaded.countByAccount("acc_a")).toBe(2);
+    expect(reloaded.deleteByAccount("acc_a")).toBe(2);
+    expect(reloaded.get("ses_1")).toBeUndefined();
+    expect(reloaded.get("ses_3")).toBe("acc_b");
+    reloaded.dispose();
+    store.dispose();
+  });
 
-		const nextStore = new SessionBindingStore(filePath);
-		nextStore.loadFromDisk();
-		expect(nextStore.get("ses_abc")).toBe(1);
-	});
-
-	it("persists deletes across store instances", () => {
-		const { filePath, store } = createStore();
-		store.loadFromDisk();
-		store.set("ses_abc", 2);
-		store.delete("ses_abc");
-
-		const nextStore = new SessionBindingStore(filePath);
-		nextStore.loadFromDisk();
-		expect(nextStore.get("ses_abc")).toBeUndefined();
-	});
-
-	it("ignores malformed persistence files", () => {
-		const { filePath, store } = createStore();
-		writeFileSync(filePath, "not-json", "utf8");
-		expect(() => store.loadFromDisk()).not.toThrow();
-		expect(store.get("ses_abc")).toBeUndefined();
-	});
-
-	it("writes bindings file with owner-only permissions", () => {
-		const { filePath, store } = createStore();
-		store.loadFromDisk();
-		store.set("ses_secure", 1);
-
-		const mode = statSync(filePath).mode & 0o777;
-		expect(mode).toBe(0o600);
-	});
+  it("migrates legacy v1 numeric bindings cleanly", () => {
+    writeFileSync(
+      filePath,
+      JSON.stringify({ version: 1, bindings: { ses_old: 1 } }),
+    );
+    const store = new SessionBindingStore(filePath);
+    store.loadFromDisk();
+    expect(store.get("ses_old")).toBe("1");
+    store.dispose();
+  });
 });

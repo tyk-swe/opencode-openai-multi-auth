@@ -1,245 +1,124 @@
-import { generatePKCE } from "@openauthjs/openauth/pkce";
-import { randomBytes } from "node:crypto";
-import type { PKCEPair, AuthorizationFlow, TokenResult, ParsedAuthInput, JWTPayload } from "../types.js";
-
-// OAuth constants (from openai/codex)
-export const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
-export const AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize";
-export const TOKEN_URL = "https://auth.openai.com/oauth/token";
-export const REDIRECT_URI = "http://localhost:1455/auth/callback";
-export const SCOPE = "openid profile email offline_access";
-
 /**
- * Generate a random state value for OAuth flow
- * @returns Random hex string
+ * Shared JWT decoding helpers, legacy Codex token refresh, and re-exports of
+ * the latest OpenCode "Sign in with ChatGPT" OAuth module.
  */
-export function createState(): string {
-	return randomBytes(16).toString("hex");
-}
+
+import {
+  LEGACY_CODEX_CLIENT_ID,
+  LEGACY_CODEX_TOKEN_URL,
+} from "../constants.js";
+import type { JWTPayload, TokenResult } from "../types.js";
+
+export * from "./chatgpt-oauth.js";
 
 /**
- * Parse authorization code and state from user input
- * @param input - User input (URL, code#state, or just code)
- * @returns Parsed authorization data
- */
-export function parseAuthorizationInput(input: string): ParsedAuthInput {
-	const value = (input || "").trim();
-	if (!value) return {};
-
-	try {
-		const url = new URL(value);
-		return {
-			code: url.searchParams.get("code") ?? undefined,
-			state: url.searchParams.get("state") ?? undefined,
-		};
-	} catch {}
-
-	if (value.includes("#")) {
-		const [code, state] = value.split("#", 2);
-		return { code, state };
-	}
-	if (value.includes("code=")) {
-		const params = new URLSearchParams(value);
-		return {
-			code: params.get("code") ?? undefined,
-			state: params.get("state") ?? undefined,
-		};
-	}
-	return { code: value };
-}
-
-/**
- * Validate OAuth state value returned from callback.
- */
-export function validateAuthorizationState(
-	parsedState: string | undefined,
-	expectedState: string,
-): boolean {
-	return !!parsedState && parsedState === expectedState;
-}
-
-/**
- * Exchange authorization code for access and refresh tokens
- * @param code - Authorization code from OAuth flow
- * @param verifier - PKCE verifier
- * @param redirectUri - OAuth redirect URI
- * @returns Token result
- */
-export async function exchangeAuthorizationCode(
-	code: string,
-	verifier: string,
-	redirectUri: string = REDIRECT_URI,
-): Promise<TokenResult> {
-	const res = await fetch(TOKEN_URL, {
-		method: "POST",
-		headers: { "Content-Type": "application/x-www-form-urlencoded" },
-		body: new URLSearchParams({
-			grant_type: "authorization_code",
-			client_id: CLIENT_ID,
-			code,
-			code_verifier: verifier,
-			redirect_uri: redirectUri,
-		}),
-	});
-	if (!res.ok) {
-		const text = await res.text().catch(() => "");
-		console.error("[openai-codex-plugin] code->token failed:", res.status, text);
-		return { type: "failed" };
-	}
-	const json = (await res.json()) as {
-		access_token?: string;
-		refresh_token?: string;
-		expires_in?: number;
-	};
-	if (
-		!json?.access_token ||
-		!json?.refresh_token ||
-		typeof json?.expires_in !== "number"
-	) {
-		console.error("[openai-codex-plugin] token response missing fields:", json);
-		return { type: "failed" };
-	}
-	return {
-		type: "success",
-		access: json.access_token,
-		refresh: json.refresh_token,
-		expires: Date.now() + json.expires_in * 1000,
-	};
-}
-
-/**
- * Decode a JWT token to extract payload
- * @param token - JWT token to decode
- * @returns Decoded payload or null if invalid
+ * Decode a JWT payload without verifying its signature (for extracting non-security
+ * display metadata such as email, plan type, or legacy account ID).
+ * For verifying OpenID Connect ID tokens during login, ALWAYS use `verifyChatGPTIdToken`.
  */
 export function decodeJWT(token: string): JWTPayload | null {
-	try {
-		const parts = token.split(".");
-		if (parts.length !== 3) return null;
-		const payload = parts[1];
-		const decoded = Buffer.from(payload, "base64url").toString("utf-8");
-		return JSON.parse(decoded) as JWTPayload;
-	} catch {
-		try {
-			const parts = token.split(".");
-			if (parts.length !== 3) return null;
-			const payload = parts[1];
-			const decoded = Buffer.from(payload, "base64").toString("utf-8");
-			return JSON.parse(decoded) as JWTPayload;
-		} catch {
-			return null;
-		}
-	}
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const payload = parts[1];
+    const decoded = Buffer.from(payload, "base64url").toString("utf-8");
+    return JSON.parse(decoded) as JWTPayload;
+  } catch {
+    try {
+      const parts = token.split(".");
+      if (parts.length !== 3) return null;
+      const payload = parts[1];
+      const decoded = Buffer.from(payload, "base64").toString("utf-8");
+      return JSON.parse(decoded) as JWTPayload;
+    } catch {
+      return null;
+    }
+  }
 }
 
 /**
- * Extract ChatGPT account ID from decoded JWT claims.
- * Mirrors upstream Codex plugin precedence for parity.
+ * Extract legacy ChatGPT account ID from decoded JWT claims.
+ * Note: New `chatgpt-token-sharing` tokens use opaque encrypted auth metadata
+ * and do NOT carry a public `chatgpt_account_id` claim.
  */
-export function extractAccountIdFromClaims(claims: JWTPayload | null): string | undefined {
-	if (!claims) return undefined;
-	if (claims.chatgpt_account_id) return claims.chatgpt_account_id;
+export function extractAccountIdFromClaims(
+  claims: JWTPayload | null,
+): string | undefined {
+  if (!claims) return undefined;
+  if (typeof claims.chatgpt_account_id === "string" && claims.chatgpt_account_id) {
+    return claims.chatgpt_account_id;
+  }
 
-	const nested = claims["https://api.openai.com/auth"]?.chatgpt_account_id;
-	if (nested) return nested;
+  const nested = claims["https://api.openai.com/auth"]?.chatgpt_account_id;
+  if (typeof nested === "string" && nested) return nested;
 
-	const orgId = claims.organizations?.[0]?.id;
-	if (orgId) return orgId;
+  const orgId = claims.organizations?.[0]?.id;
+  if (typeof orgId === "string" && orgId) return orgId;
 
-	return undefined;
+  return undefined;
 }
 
-/**
- * Extract ChatGPT account ID directly from a JWT token.
- */
+/** Extract legacy ChatGPT account ID directly from a JWT token. */
 export function extractAccountIdFromToken(token: string): string | undefined {
-	const claims = decodeJWT(token);
-	return extractAccountIdFromClaims(claims);
+  return extractAccountIdFromClaims(decodeJWT(token));
 }
 
 /**
- * Refresh access token using refresh token
- * @param refreshToken - Refresh token
- * @returns Token result
+ * Refresh an access token for a legacy `codex-legacy` (`app_EMoamEEZ73f0CkXaXp7hrann`) account.
  */
-export async function refreshAccessToken(refreshToken: string): Promise<TokenResult> {
-	try {
-		const response = await fetch(TOKEN_URL, {
-			method: "POST",
-			headers: { "Content-Type": "application/x-www-form-urlencoded" },
-			body: new URLSearchParams({
-				grant_type: "refresh_token",
-				refresh_token: refreshToken,
-				client_id: CLIENT_ID,
-			}),
-		});
+export async function refreshLegacyCodexToken(
+  refreshToken: string,
+  tokenUrl = LEGACY_CODEX_TOKEN_URL,
+): Promise<TokenResult> {
+  try {
+    const res = await fetch(tokenUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+        client_id: LEGACY_CODEX_CLIENT_ID,
+      }).toString(),
+      signal: AbortSignal.timeout(15_000),
+    });
 
-		if (!response.ok) {
-			const text = await response.text().catch(() => "");
-			console.error(
-				"[openai-codex-plugin] Token refresh failed:",
-				response.status,
-				text,
-			);
-			try {
-				const errorData = JSON.parse(text) as { error?: { code?: string } };
-				if (errorData?.error?.code === "refresh_token_reused" || 
-				    errorData?.error?.code === "invalid_grant") {
-					return { type: "failed", code: errorData.error.code };
-				}
-			} catch {}
-			return { type: "failed" };
-		}
+    if (!res.ok) {
+      let errorCode: string | undefined;
+      try {
+        const body = (await res.json()) as { error?: string | { code?: string } };
+        errorCode =
+          typeof body?.error === "string"
+            ? body.error
+            : body?.error?.code;
+      } catch {
+        // Ignore parse error.
+      }
+      return { type: "failed", code: errorCode, status: res.status };
+    }
 
-		const json = (await response.json()) as {
-			access_token?: string;
-			refresh_token?: string;
-			expires_in?: number;
-		};
-		if (
-			!json?.access_token ||
-			!json?.refresh_token ||
-			typeof json?.expires_in !== "number"
-		) {
-			console.error(
-				"[openai-codex-plugin] Token refresh response missing fields:",
-				json,
-			);
-			return { type: "failed" };
-		}
+    const json = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
 
-		return {
-			type: "success",
-			access: json.access_token,
-			refresh: json.refresh_token,
-			expires: Date.now() + json.expires_in * 1000,
-		};
-	} catch (error) {
-		const err = error as Error;
-		console.error("[openai-codex-plugin] Token refresh error:", err);
-		return { type: "failed" };
-	}
+    if (!json.access_token || !json.refresh_token) {
+      return { type: "failed", status: res.status };
+    }
+
+    return {
+      type: "success",
+      access: json.access_token,
+      refresh: json.refresh_token,
+      expires: Date.now() + (json.expires_in ?? 3600) * 1000,
+    };
+  } catch {
+    return { type: "failed" };
+  }
 }
 
-/**
- * Create OAuth authorization flow
- * @returns Authorization flow details
- */
-export async function createAuthorizationFlow(): Promise<AuthorizationFlow> {
-	const pkce = (await generatePKCE()) as PKCEPair;
-	const state = createState();
-
-	const url = new URL(AUTHORIZE_URL);
-	url.searchParams.set("response_type", "code");
-	url.searchParams.set("client_id", CLIENT_ID);
-	url.searchParams.set("redirect_uri", REDIRECT_URI);
-	url.searchParams.set("scope", SCOPE);
-	url.searchParams.set("code_challenge", pkce.challenge);
-	url.searchParams.set("code_challenge_method", "S256");
-	url.searchParams.set("state", state);
-	url.searchParams.set("id_token_add_organizations", "true");
-	url.searchParams.set("codex_cli_simplified_flow", "true");
-	url.searchParams.set("originator", "opencode");
-
-	return { pkce, state, url: url.toString() };
-}
+/** Backward-compatible alias for legacy callers. */
+export const refreshAccessToken = refreshLegacyCodexToken;

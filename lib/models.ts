@@ -1,122 +1,78 @@
 /**
- * Codex Models API
- * Fetches available models from the ChatGPT backend
- * This call may be necessary to "unlock" access to certain models like gpt-5.3-codex
+ * Cached per-account model inventory lookup for Sign in with ChatGPT (`api.openai.com/v1/models`).
+ * Non-blocking and strictly read-only — never alters or downgrades requested models.
  */
 
-import { CODEX_BASE_URL, URL_PATHS, PLUGIN_VERSION, CODEX_ORIGINATOR } from "./constants.js";
-import { release as osRelease } from "node:os";
+import { CHATGPT_API_BASE_URL, LEGACY_CODEX_BASE_URL } from "./constants.js";
+import { TtlCache } from "./cache/ttl-cache.js";
+import type { AuthMode } from "./types.js";
 
-/** Model info returned from the /models endpoint */
 export interface ModelInfo {
-	slug: string;
-	display_name: string;
-	description?: string;
-	default_reasoning_level?: string;
-	supported_reasoning_levels?: string[];
-	visibility?: string;
-	supported_in_api?: boolean;
+  slug: string;
+  display_name?: string;
+  visibility?: string;
+  supported_in_api?: boolean;
+  service_tiers?: Array<{ id: string }>;
 }
 
-/** Response from /models endpoint */
-interface ModelsResponse {
-	models: ModelInfo[];
-}
+const modelCache = new TtlCache<string, ModelInfo[]>({
+  maxEntries: 50,
+  ttlMs: 10 * 60 * 1000,
+  staleWhileRevalidateMs: 30 * 60 * 1000,
+});
 
-/** Cache for available models per account */
-const modelsCache = new Map<string, { models: ModelInfo[]; fetchedAt: number }>();
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
-
-/**
- * Generates User-Agent for models requests
- */
-function getCodexUserAgent(): string {
-	const platform = process.platform;
-	const arch = process.arch;
-	const osType = platform === "darwin" ? "Mac OS" : platform === "win32" ? "Windows" : "Linux";
-	const osVersion = osRelease();
-	return `${CODEX_ORIGINATOR}/${PLUGIN_VERSION} (${osType} ${osVersion}; ${arch}) opencode-plugin`;
-}
-
-/**
- * Fetch available models from the Codex backend
- * This call may help "register" the client and enable access to newer models
- *
- * @param accessToken - OAuth access token
- * @param accountId - ChatGPT account ID
- * @returns List of available models
- */
 export async function fetchAvailableModels(
-	accessToken: string,
-	accountId: string,
+  accountKey: string,
+  accessToken: string,
+  options: { authMode?: AuthMode; accountId?: string; forceRefresh?: boolean } = {},
 ): Promise<ModelInfo[]> {
-	const cacheKey = accountId;
-	const cached = modelsCache.get(cacheKey);
+  if (!accessToken) return [];
+  const authMode = options.authMode ?? "chatgpt-token-sharing";
 
-	// Return cached if still valid
-	if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
-		return cached.models;
-	}
+  return modelCache.getOrLoad(
+    accountKey,
+    async () => {
+      const url =
+        authMode === "codex-legacy"
+          ? `${LEGACY_CODEX_BASE_URL}/models`
+          : `${CHATGPT_API_BASE_URL}/models`;
 
-	const url = `${CODEX_BASE_URL}${URL_PATHS.CODEX_MODELS}?client_version=${PLUGIN_VERSION}`;
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json",
+      };
+      if (authMode === "codex-legacy" && options.accountId) {
+        headers["chatgpt-account-id"] = options.accountId;
+      }
 
-	try {
-		const response = await fetch(url, {
-			method: "GET",
-			headers: {
-				Authorization: `Bearer ${accessToken}`,
-				"chatgpt-account-id": accountId,
-				"User-Agent": getCodexUserAgent(),
-				originator: CODEX_ORIGINATOR,
-				Accept: "application/json",
-			},
-		});
-
-		if (!response.ok) {
-			console.error(`[openai-codex-plugin] Failed to fetch models: ${response.status}`);
-			return cached?.models || [];
-		}
-
-		const data = (await response.json()) as ModelsResponse;
-		const models = data.models || [];
-
-		// Cache the result
-		modelsCache.set(cacheKey, { models, fetchedAt: Date.now() });
-
-		return models;
-	} catch (error) {
-		console.error("[openai-codex-plugin] Error fetching models:", error);
-		return cached?.models || [];
-	}
+      const response = await fetch(url, {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        throw new Error(`Model list fetch failed: ${response.status}`);
+      }
+      const data = (await response.json()) as {
+        models?: ModelInfo[];
+        data?: Array<{ id: string }>;
+      };
+      if (Array.isArray(data.models)) {
+        return data.models.filter((m) => m.visibility !== "hide");
+      }
+      if (Array.isArray(data.data)) {
+        return data.data.map((m) => ({
+          slug: m.id,
+          visibility: "list",
+          supported_in_api: true,
+        }));
+      }
+      return [];
+    },
+    { forceRefresh: options.forceRefresh },
+  ).catch(() => []);
 }
 
-/**
- * Check if a specific model is available for an account
- *
- * @param modelSlug - Model slug to check (e.g., "gpt-5.3-codex")
- * @param accessToken - OAuth access token
- * @param accountId - ChatGPT account ID
- * @returns True if model is available
- */
-export async function isModelAvailable(
-	modelSlug: string,
-	accessToken: string,
-	accountId: string,
-): Promise<boolean> {
-	const models = await fetchAvailableModels(accessToken, accountId);
-	return models.some((m) => m.slug === modelSlug);
-}
-
-/**
- * Pre-fetch models to potentially "unlock" access to newer models
- * Call this before making requests to ensure the backend knows about our client
- *
- * @param accessToken - OAuth access token
- * @param accountId - ChatGPT account ID
- */
-export async function prefetchModels(
-	accessToken: string,
-	accountId: string,
-): Promise<void> {
-	await fetchAvailableModels(accessToken, accountId);
+export function clearModelsCache(): void {
+  modelCache.clear();
 }

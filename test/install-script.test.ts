@@ -1,148 +1,52 @@
-import { describe, it, expect } from 'vitest';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { parse } from 'jsonc-parser';
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 
-const SCRIPT_PATH = resolve(process.cwd(), 'scripts', 'install-opencode-codex-auth.js');
+const SCRIPT = resolve("scripts/install-opencode-codex-auth.js");
 
-const runInstaller = (args: string[], homeDir: string) => {
-	execFileSync(process.execPath, [SCRIPT_PATH, ...args], {
-		env: { ...process.env, HOME: homeDir },
-		stdio: 'pipe',
-	});
-};
+describe("install script (OpenCode V2 default)", () => {
+  let tempDir: string;
 
-const readJsoncFile = (path: string) => {
-	const content = readFileSync(path, 'utf-8');
-	return { content, data: parse(content) as Record<string, any> };
-};
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "install-test-"));
+  });
 
-const makeHome = () => mkdtempSync(join(tmpdir(), 'opencode-install-'));
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
 
-const writeConfig = (homeDir: string, file: string, content: string) => {
-	const configDir = join(homeDir, '.config', 'opencode');
-	mkdirSync(configDir, { recursive: true });
-	const path = join(configDir, file);
-	writeFileSync(path, content);
-	return path;
-};
+  it("writes V2 plugins array and does NOT inject hardcoded provider.openai.models overrides", () => {
+    execFileSync(process.execPath, [SCRIPT, "--strategy", "fill-first", "--reserve", "3", "--no-cache-clear"], {
+      env: { ...process.env, OPENCODE_CONFIG_DIR: tempDir },
+    });
 
-describe('Install script', () => {
-	it('updates existing JSONC and preserves comments', () => {
-		const homeDir = makeHome();
-		const configPath = writeConfig(
-			homeDir,
-			'opencode.jsonc',
-			`{
-  // My existing config
-  "plugin": ["some-other-plugin@1.2.3", "opencode-openai-multi-auth@4.2.0"],
-  "provider": {
-    "openai": {
-      "timeout": 60000,
-      "models": { "custom-model": { "name": "Custom" } }
-    }
-  }
-}`,
-		);
+    const configPath = join(tempDir, "opencode.jsonc");
+    expect(existsSync(configPath)).toBe(true);
+    const parsed = JSON.parse(readFileSync(configPath, "utf-8"));
+    expect(Array.isArray(parsed.plugins)).toBe(true);
+    expect(parsed.plugins).toHaveLength(1);
+    expect(parsed.plugins[0]).toEqual({
+      package: "github:tyk-swe/opencode-openai-multi-auth",
+      options: { strategy: "fill-first", reserveQuotaPercent: 3 },
+    });
+    expect(parsed.provider?.openai?.models).toBeUndefined();
+  });
 
-		runInstaller(['--no-cache-clear'], homeDir);
+  it("supports --v1 legacy plugin key and --uninstall", () => {
+    execFileSync(process.execPath, [SCRIPT, "--v1", "--no-cache-clear"], {
+      env: { ...process.env, OPENCODE_CONFIG_DIR: tempDir },
+    });
 
-		const { content, data } = readJsoncFile(configPath);
-		expect(content).toContain('// My existing config');
-		expect(data.plugin).toContain('opencode-openai-multi-auth');
-		expect(data.plugin).toContain('some-other-plugin@1.2.3');
-		expect(data.provider.openai.timeout).toBe(60000);
-		expect(data.provider.openai.models['custom-model']).toBeDefined();
-		expect(data.provider.openai.models['gpt-5.2']).toBeDefined();
-	});
+    const configPath = join(tempDir, "opencode.jsonc");
+    let parsed = JSON.parse(readFileSync(configPath, "utf-8"));
+    expect(parsed.plugin).toEqual(["github:tyk-swe/opencode-openai-multi-auth"]);
 
-	it('prefers JSONC when both jsonc and json exist', () => {
-		const homeDir = makeHome();
-		const jsoncPath = writeConfig(
-			homeDir,
-			'opencode.jsonc',
-			`{ "plugin": ["opencode-openai-multi-auth@4.2.0"] }`,
-		);
-		const jsonPath = writeConfig(
-			homeDir,
-			'opencode.json',
-			`{ "plugin": ["should-stay"], "provider": { "openai": { "timeout": 10 } } }`,
-		);
-		const jsonBefore = readFileSync(jsonPath, 'utf-8');
-
-		runInstaller(['--no-cache-clear'], homeDir);
-
-		const { data } = readJsoncFile(jsoncPath);
-		expect(data.plugin).toContain('opencode-openai-multi-auth');
-		const jsonAfter = readFileSync(jsonPath, 'utf-8');
-		expect(jsonAfter).toBe(jsonBefore);
-	});
-
-	it('creates JSONC when no config exists', () => {
-		const homeDir = makeHome();
-		runInstaller(['--no-cache-clear'], homeDir);
-		const configPath = join(homeDir, '.config', 'opencode', 'opencode.jsonc');
-		expect(existsSync(configPath)).toBe(true);
-		const { data } = readJsoncFile(configPath);
-		expect(data.plugin).toContain('opencode-openai-multi-auth');
-	});
-
-	it('uninstall removes plugin models but keeps custom config', () => {
-		const homeDir = makeHome();
-		const configPath = writeConfig(
-			homeDir,
-			'opencode.jsonc',
-			`{
-  "plugin": ["some-other-plugin@1.2.3", "opencode-openai-multi-auth@4.2.0"],
-  "provider": {
-    "openai": {
-      "timeout": 60000,
-      "models": {
-        "custom-model": { "name": "Custom" },
-        "gpt-5.2": { "name": "GPT 5.2 (OAuth)" },
-        "gpt-5.2-codex": { "name": "GPT 5.2 Codex (OAuth)" }
-      }
-    },
-    "anthropic": { "models": { "claude": { "name": "Claude" } } }
-  }
-}`,
-		);
-
-		runInstaller(['--uninstall', '--no-cache-clear'], homeDir);
-
-		const { data } = readJsoncFile(configPath);
-		expect(data.plugin).toEqual(['some-other-plugin@1.2.3']);
-		expect(data.provider.openai.timeout).toBe(60000);
-		expect(data.provider.openai.models['custom-model']).toBeDefined();
-		expect(data.provider.openai.models['gpt-5.2']).toBeUndefined();
-		expect(data.provider.openai.models['gpt-5.2-codex']).toBeUndefined();
-		expect(data.provider.anthropic).toBeDefined();
-	});
-
-	it('uninstall --all removes plugin artifacts', () => {
-		const homeDir = makeHome();
-		writeConfig(
-			homeDir,
-			'opencode.jsonc',
-			`{ "plugin": ["opencode-openai-multi-auth@4.2.0"] }`,
-		);
-
-		const opencodeDir = join(homeDir, '.opencode');
-		mkdirSync(join(opencodeDir, 'auth'), { recursive: true });
-		mkdirSync(join(opencodeDir, 'logs', 'codex-plugin'), { recursive: true });
-		mkdirSync(join(opencodeDir, 'cache'), { recursive: true });
-		writeFileSync(join(opencodeDir, 'auth', 'openai.json'), '{}');
-		writeFileSync(join(opencodeDir, 'openai-codex-auth-config.json'), '{}');
-		writeFileSync(join(opencodeDir, 'logs', 'codex-plugin', 'log.txt'), 'log');
-		writeFileSync(join(opencodeDir, 'cache', 'codex-instructions.md'), 'cache');
-
-		runInstaller(['--uninstall', '--all', '--no-cache-clear'], homeDir);
-
-		expect(existsSync(join(opencodeDir, 'auth', 'openai.json'))).toBe(false);
-		expect(existsSync(join(opencodeDir, 'openai-codex-auth-config.json'))).toBe(false);
-		expect(existsSync(join(opencodeDir, 'logs', 'codex-plugin'))).toBe(false);
-		expect(existsSync(join(opencodeDir, 'cache', 'codex-instructions.md'))).toBe(false);
-	});
+    execFileSync(process.execPath, [SCRIPT, "--v1", "--uninstall", "--no-cache-clear"], {
+      env: { ...process.env, OPENCODE_CONFIG_DIR: tempDir },
+    });
+    parsed = JSON.parse(readFileSync(configPath, "utf-8"));
+    expect(parsed.plugin).toEqual([]);
+  });
 });

@@ -1,35 +1,53 @@
 {
   "name": "opencode-openai-multi-auth",
-  "version": "5.0.6",
-  "description": "OpenAI ChatGPT OAuth plugin for opencode with multi-account rotation on rate limits",
+  "version": "6.0.0",
+  "description": "Multi-account Sign in with ChatGPT plugin for OpenCode (V2 + V1) with fill-first 3% reserve rotation, prompt-cache affinity, and zero coding-quality degradation",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./tui": {
+      "types": "./dist/tui.d.ts",
+      "import": "./dist/tui.js"
+    },
+    "./rpc": {
+      "types": "./dist/rpc.d.ts",
+      "import": "./dist/rpc.js"
+    }
+  },
   "license": "MIT",
-  "author": "@zenysTx",
+  "author": "@zenysTx (forked and modernized by @tyk-swe)",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dkraemerwork/opencode-openai-multi-auth.git"
+    "url": "git+https://github.com/tyk-swe/opencode-openai-multi-auth.git"
   },
   "keywords": [
     "opencode",
     "openai",
-    "codex",
     "chatgpt",
     "oauth",
-    "gpt-5",
+    "token-sharing",
     "plugin",
-    "auth",
     "multi-account",
+    "fill-first",
     "rate-limit",
-    "rotation"
+    "rotation",
+    "prompt-cache"
   ],
-  "homepage": "https://github.com/dkraemerwork/opencode-openai-multi-auth#readme",
+  "homepage": "https://github.com/tyk-swe/opencode-openai-multi-auth#readme",
   "bugs": {
-    "url": "https://github.com/dkraemerwork/opencode-openai-multi-auth/issues"
+    "url": "https://github.com/tyk-swe/opencode-openai-multi-auth/issues"
   },
   "scripts": {
-    "build": "tsc && cp lib/oauth-success.html dist/lib/",
+    "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -51,23 +69,27 @@
     "node": ">=20.0.0"
   },
   "peerDependencies": {
-    "@opencode-ai/plugin": "^1.0.150"
+    "@opencode/plugin": "^2.0.27 || ^0.0.0-dev",
+    "@opencode-ai/plugin": "^1.18.0"
   },
-  "devDependencies": {
-    "@opencode-ai/plugin": "^1.0.150",
-    "@opencode-ai/sdk": "^1.0.150",
-    "@types/node": "^24.6.2",
-    "@vitest/ui": "^3.2.4",
-    "typescript": "^5.9.3",
-    "vitest": "^3.2.4"
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    },
+    "@opencode-ai/plugin": {
+      "optional": true
+    }
   },
   "dependencies": {
-    "@openauthjs/openauth": "^0.4.3",
-    "hono": "^4.10.4",
+    "jose": "^6.3.1",
     "jsonc-parser": "^3.3.1"
   },
-  "overrides": {
-    "hono": "^4.10.4",
-    "vite": "^7.1.12"
+  "devDependencies": {
+    "@opencode/plugin": "^2.6.5",
+    "@opencode-ai/plugin": "^1.19.6",
+    "@opencode-ai/sdk": "^1.19.6",
+    "@types/node": "^24.6.2",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
   }
 }

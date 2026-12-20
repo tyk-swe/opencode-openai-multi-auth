@@ -22,6 +22,8 @@
   },
   "include": [
     "index.ts",
+    "rpc.ts",
+    "tui.ts",
     "lib/**/*.ts"
   ],
   "exclude": [

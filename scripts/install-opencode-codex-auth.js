@@ -1,430 +1,241 @@
 #!/usr/bin/env node
 
+/**
+ * Installer for opencode-openai-multi-auth v6.
+ *
+ * OpenCode V2 (default):
+ *   - Updates `plugins` array in `~/.config/opencode/opencode.jsonc` (or `.json`)
+ *   - NEVER injects hardcoded `provider.openai.models` overrides so OpenCode's
+ *     official live ChatGPT model catalog, context caps, and coding quality stay intact.
+ *
+ * Legacy OpenCode V1 (`--v1`):
+ *   - Updates `plugin` array in `~/.config/opencode/opencode.jsonc` (or `.json`)
+ */
+
 import { existsSync } from "node:fs";
-import { readFile, writeFile, mkdir, copyFile, rm } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { dirname, join, resolve } from "node:path";
+import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { homedir } from "node:os";
 import { parse, modify, applyEdits, printParseErrorCode } from "jsonc-parser";
 
 const PLUGIN_NAME = "opencode-openai-multi-auth";
-const args = new Set(process.argv.slice(2));
+const DEFAULT_SPEC = "github:tyk-swe/opencode-openai-multi-auth";
+const VALID_STRATEGIES = new Set(["fill-first", "sticky", "round-robin", "hybrid"]);
 
-if (args.has("--help") || args.has("-h")) {
-	console.log(`Usage: ${PLUGIN_NAME} [--modern|--legacy] [--uninstall] [--all] [--dry-run] [--no-cache-clear]\n\n` +
-		"Default behavior:\n" +
-		"  - Installs/updates global config at ~/.config/opencode/opencode.jsonc (falls back to .json)\n" +
-		"  - Uses modern config (variants) by default\n" +
-		"  - Ensures plugin is unpinned (latest)\n" +
-		"  - Clears OpenCode plugin cache\n\n" +
-		"Options:\n" +
-		"  --modern           Force modern config (default)\n" +
-		"  --legacy           Use legacy config (older OpenCode versions)\n" +
-		"  --uninstall        Remove plugin + OpenAI config entries from global config\n" +
-		"  --all              With --uninstall, also remove tokens, logs, and cached instructions\n" +
-		"  --dry-run          Show actions without writing\n" +
-		"  --no-cache-clear   Skip clearing OpenCode cache\n"
-	);
-	process.exit(0);
+function parseArgs(argv) {
+  let useV1 = false;
+  let uninstall = false;
+  let uninstallAll = false;
+  let dryRun = false;
+  let skipCacheClear = false;
+  let help = false;
+  let strategy = undefined;
+  let reserve = undefined;
+  let targetSpec = DEFAULT_SPEC;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") help = true;
+    else if (arg === "--v1" || arg === "--legacy") useV1 = true;
+    else if (arg === "--uninstall") uninstall = true;
+    else if (arg === "--all") {
+      uninstall = true;
+      uninstallAll = true;
+    } else if (arg === "--dry-run") dryRun = true;
+    else if (arg === "--no-cache-clear") skipCacheClear = true;
+    else if (arg === "--strategy" && argv[i + 1]) {
+      strategy = argv[++i].trim().toLowerCase();
+    } else if (arg.startsWith("--strategy=")) {
+      strategy = arg.slice("--strategy=".length).trim().toLowerCase();
+    } else if (arg === "--reserve" && argv[i + 1]) {
+      reserve = Number(argv[++i]);
+    } else if (arg.startsWith("--reserve=")) {
+      reserve = Number(arg.slice("--reserve=".length));
+    } else if (arg === "--package" && argv[i + 1]) {
+      targetSpec = argv[++i].trim();
+    } else if (arg.startsWith("--package=")) {
+      targetSpec = arg.slice("--package=".length).trim();
+    }
+  }
+
+  return {
+    useV1,
+    uninstall,
+    uninstallAll,
+    dryRun,
+    skipCacheClear,
+    help,
+    strategy,
+    reserve,
+    targetSpec,
+  };
 }
 
-const useLegacy = args.has("--legacy");
-const useModern = args.has("--modern") || !useLegacy;
-const uninstallRequested = args.has("--uninstall") || args.has("--all");
-const uninstallAll = args.has("--all");
-const dryRun = args.has("--dry-run");
-const skipCacheClear = args.has("--no-cache-clear");
+const opts = parseArgs(process.argv.slice(2));
 
-const scriptDir = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(scriptDir, "..");
-const templatePath = join(
-	repoRoot,
-	"config",
-	useLegacy ? "opencode-legacy.json" : "opencode-modern.json"
-);
+if (opts.help) {
+  console.log(
+    `Usage: ${PLUGIN_NAME} [options]\n\n` +
+      "Default behavior (OpenCode V2):\n" +
+      "  - Adds plugin entry to `plugins` array in ~/.config/opencode/opencode.jsonc (or .json)\n" +
+      "  - Keeps OpenCode's official ChatGPT model catalog untouched (no model overrides)\n" +
+      "  - Defaults to fill-first strategy with 3% quota reserve\n\n" +
+      "Options:\n" +
+      "  --strategy <name>   fill-first (default), sticky, round-robin, hybrid\n" +
+      "  --reserve <percent> Quota % to leave before switching (default 3, 0-50)\n" +
+      "  --package <spec>    Plugin package/git spec (default github:tyk-swe/opencode-openai-multi-auth)\n" +
+      "  --v1                Write legacy V1 `plugin` array instead of V2 `plugins`\n" +
+      "  --uninstall         Remove plugin entry from global OpenCode config\n" +
+      "  --all               With --uninstall, also remove saved accounts, bindings, and cache\n" +
+      "  --dry-run           Show planned changes without writing files\n" +
+      "  --no-cache-clear    Skip clearing OpenCode plugin cache\n",
+  );
+  process.exit(0);
+}
 
-const configDir = join(homedir(), ".config", "opencode");
-const configPathJson = join(configDir, "opencode.json");
+if (opts.strategy && !VALID_STRATEGIES.has(opts.strategy)) {
+  console.error(
+    `Invalid strategy "${opts.strategy}". Expected one of: fill-first, sticky, round-robin, hybrid.`,
+  );
+  process.exit(1);
+}
+
+if (opts.reserve !== undefined && (!Number.isFinite(opts.reserve) || opts.reserve < 0 || opts.reserve > 50)) {
+  console.error(`Invalid --reserve value "${opts.reserve}". Expected a number between 0 and 50.`);
+  process.exit(1);
+}
+
+const configDir = process.env.OPENCODE_CONFIG_DIR || join(homedir(), ".config", "opencode");
 const configPathJsonc = join(configDir, "opencode.jsonc");
+const configPathJson = join(configDir, "opencode.json");
 const cacheDir = join(homedir(), ".cache", "opencode");
-const cacheNodeModules = join(cacheDir, "node_modules", PLUGIN_NAME);
-const cacheBunLock = join(cacheDir, "bun.lock");
-const cachePackageJson = join(cacheDir, "package.json");
-const opencodeAuthPath = join(homedir(), ".opencode", "auth", "openai.json");
-const pluginConfigPath = join(
-	homedir(),
-	".opencode",
-	"openai-codex-auth-config.json",
-);
-const pluginLogDir = join(homedir(), ".opencode", "logs", "codex-plugin");
-const opencodeCacheDir = join(homedir(), ".opencode", "cache");
 
-function log(message) {
-	console.log(message);
+function isOurEntry(entry) {
+  if (typeof entry === "string") {
+    return (
+      entry === PLUGIN_NAME ||
+      entry.startsWith(`${PLUGIN_NAME}@`) ||
+      entry.includes(PLUGIN_NAME)
+    );
+  }
+  if (entry && typeof entry === "object" && typeof entry.package === "string") {
+    return (
+      entry.package === PLUGIN_NAME ||
+      entry.package.startsWith(`${PLUGIN_NAME}@`) ||
+      entry.package.includes(PLUGIN_NAME)
+    );
+  }
+  return false;
 }
 
-function normalizePluginList(list) {
-	const entries = Array.isArray(list) ? list.filter(Boolean) : [];
-	const filtered = entries.filter((entry) => {
-		if (typeof entry !== "string") return true;
-		return entry !== PLUGIN_NAME && !entry.startsWith(`${PLUGIN_NAME}@`);
-	});
-	return [...filtered, PLUGIN_NAME];
+function buildPluginEntry() {
+  const options = {};
+  if (opts.strategy) options.strategy = opts.strategy;
+  if (opts.reserve !== undefined) options.reserveQuotaPercent = opts.reserve;
+
+  if (!opts.useV1 && Object.keys(options).length > 0) {
+    return { package: opts.targetSpec, options };
+  }
+  return opts.targetSpec;
 }
 
-function removePluginEntries(list) {
-	const entries = Array.isArray(list) ? list.filter(Boolean) : [];
-	return entries.filter((entry) => {
-		if (typeof entry !== "string") return true;
-		if (entry === PLUGIN_NAME || entry.startsWith(`${PLUGIN_NAME}@`)) {
-			return false;
-		}
-		return !entry.includes(PLUGIN_NAME);
-	});
+function updateJsoncField(text, path, value) {
+  const edits = modify(text, path, value, {
+    formattingOptions: { tabSize: 2, insertSpaces: true },
+  });
+  return applyEdits(text, edits);
 }
 
-function mergeOpenAIConfig(existingOpenAI, templateOpenAI) {
-	const existing = existingOpenAI && typeof existingOpenAI === "object"
-		? existingOpenAI
-		: {};
-	const template = templateOpenAI && typeof templateOpenAI === "object"
-		? templateOpenAI
-		: {};
-	const existingOptions =
-		existing.options && typeof existing.options === "object"
-			? existing.options
-			: {};
-	const templateOptions =
-		template.options && typeof template.options === "object"
-			? template.options
-			: {};
-	const existingModels =
-		existing.models && typeof existing.models === "object"
-			? existing.models
-			: {};
-	const templateModels =
-		template.models && typeof template.models === "object"
-			? template.models
-			: {};
-
-	return {
-		...existing,
-		...template,
-		options: { ...existingOptions, ...templateOptions },
-		models: { ...existingModels, ...templateModels },
-	};
-}
-
-async function getKnownModelIds() {
-	const legacyTemplate = await readJson(
-		join(repoRoot, "config", "opencode-legacy.json"),
-	);
-	const modernTemplate = await readJson(
-		join(repoRoot, "config", "opencode-modern.json"),
-	);
-	const legacyModels = Object.keys(
-		legacyTemplate?.provider?.openai?.models || {},
-	);
-	const modernModels = Object.keys(
-		modernTemplate?.provider?.openai?.models || {},
-	);
-	return new Set([...legacyModels, ...modernModels]);
-}
-
-function formatJson(obj) {
-	return `${JSON.stringify(obj, null, 2)}\n`;
-}
-
-const JSONC_PARSE_OPTIONS = { allowTrailingComma: true, disallowComments: false };
-const JSONC_FORMAT_OPTIONS = { insertSpaces: true, tabSize: 2, eol: "\n" };
-
-function resolveConfigPath() {
-	if (existsSync(configPathJsonc)) {
-		return configPathJsonc;
-	}
-	if (existsSync(configPathJson)) {
-		return configPathJson;
-	}
-	return configPathJsonc;
-}
-
-async function readJson(filePath) {
-	const content = await readFile(filePath, "utf-8");
-	return JSON.parse(content);
-}
-
-async function readJsonc(filePath) {
-	const content = await readFile(filePath, "utf-8");
-	const errors = [];
-	const data = parse(content, errors, JSONC_PARSE_OPTIONS);
-	if (errors.length) {
-		const formatted = errors
-			.map((error) => printParseErrorCode(error.error))
-			.join(", ");
-		throw new Error(`Invalid JSONC (${formatted})`);
-	}
-	return { content, data: data ?? {} };
-}
-
-function applyJsoncUpdates(content, updates) {
-	let next = content;
-	for (const update of updates) {
-		const edits = modify(next, update.path, update.value, {
-			formattingOptions: JSONC_FORMAT_OPTIONS,
-		});
-		next = applyEdits(next, edits);
-	}
-	return next.endsWith("\n") ? next : `${next}\n`;
-}
-
-async function backupConfig(sourcePath) {
-	const timestamp = new Date()
-		.toISOString()
-		.replace(/[:.]/g, "-")
-		.replace("T", "_")
-		.replace("Z", "");
-	const backupPath = `${sourcePath}.bak-${timestamp}`;
-	if (!dryRun) {
-		await copyFile(sourcePath, backupPath);
-	}
-	return backupPath;
-}
-
-async function removePluginFromCachePackage() {
-	if (!existsSync(cachePackageJson)) {
-		return;
-	}
-
-	let cacheData;
-	try {
-		cacheData = await readJson(cachePackageJson);
-	} catch (error) {
-		log(`Warning: Could not parse ${cachePackageJson} (${error}). Skipping.`);
-		return;
-	}
-
-	const sections = [
-		"dependencies",
-		"devDependencies",
-		"peerDependencies",
-		"optionalDependencies",
-	];
-
-	let changed = false;
-	for (const section of sections) {
-		const deps = cacheData?.[section];
-		if (deps && typeof deps === "object" && PLUGIN_NAME in deps) {
-			delete deps[PLUGIN_NAME];
-			changed = true;
-		}
-	}
-
-	if (!changed) {
-		return;
-	}
-
-	if (dryRun) {
-		log(`[dry-run] Would update ${cachePackageJson} to remove ${PLUGIN_NAME}`);
-		return;
-	}
-
-	await writeFile(cachePackageJson, formatJson(cacheData), "utf-8");
-}
-
-async function clearCache() {
-	if (skipCacheClear) {
-		log("Skipping cache clear (--no-cache-clear).");
-		return;
-	}
-
-	if (dryRun) {
-		log(`[dry-run] Would remove ${cacheNodeModules}`);
-		log(`[dry-run] Would remove ${cacheBunLock}`);
-	} else {
-		await rm(cacheNodeModules, { recursive: true, force: true });
-		await rm(cacheBunLock, { force: true });
-	}
-
-	await removePluginFromCachePackage();
-}
-
-async function clearPluginArtifacts() {
-	if (dryRun) {
-		log(`[dry-run] Would remove ${opencodeAuthPath}`);
-		log(`[dry-run] Would remove ${pluginConfigPath}`);
-		log(`[dry-run] Would remove ${pluginLogDir}`);
-	} else {
-		await rm(opencodeAuthPath, { force: true });
-		await rm(pluginConfigPath, { force: true });
-		await rm(pluginLogDir, { recursive: true, force: true });
-	}
-
-	const cacheFiles = [
-		"codex-instructions.md",
-		"codex-instructions-meta.json",
-		"codex-max-instructions.md",
-		"codex-max-instructions-meta.json",
-		"gpt-5.1-instructions.md",
-		"gpt-5.1-instructions-meta.json",
-		"gpt-5.2-instructions.md",
-		"gpt-5.2-instructions-meta.json",
-		"gpt-5.2-codex-instructions.md",
-		"gpt-5.2-codex-instructions-meta.json",
-		"opencode-codex.txt",
-		"opencode-codex-meta.json",
-	];
-
-	for (const file of cacheFiles) {
-		const target = join(opencodeCacheDir, file);
-		if (dryRun) {
-			log(`[dry-run] Would remove ${target}`);
-		} else {
-			await rm(target, { force: true });
-		}
-	}
+async function resolveConfigPath() {
+  if (existsSync(configPathJsonc)) return configPathJsonc;
+  if (existsSync(configPathJson)) return configPathJson;
+  return configPathJsonc;
 }
 
 async function main() {
-	if (!existsSync(templatePath)) {
-		throw new Error(`Config template not found at ${templatePath}`);
-	}
+  const configPath = await resolveConfigPath();
+  let text = "{}";
 
-	const configPath = resolveConfigPath();
-	const configExists = existsSync(configPath);
+  if (existsSync(configPath)) {
+    text = await readFile(configPath, "utf8");
+  }
 
-	if (uninstallRequested) {
-		if (!configExists) {
-			log("No existing config found. Nothing to uninstall.");
-		} else {
-			const backupPath = await backupConfig(configPath);
-			log(`${dryRun ? "[dry-run] Would create backup" : "Backup created"}: ${backupPath}`);
+  const errors = [];
+  const parsed = parse(text, errors, { allowTrailingComma: true, disallowComments: false });
+  if (errors.length > 0 && existsSync(configPath)) {
+    const first = errors[0];
+    console.warn(
+      `Warning: parse issue in ${configPath} (${printParseErrorCode(first.error)}). Proceeding cautiously.`,
+    );
+  }
 
-			try {
-				const { content, data } = await readJsonc(configPath);
-				const existing = data ?? {};
-				const pluginList = removePluginEntries(existing.plugin);
+  const root = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  const listKey = opts.useV1 ? "plugin" : "plugins";
+  const existingList = Array.isArray(root[listKey]) ? root[listKey] : [];
 
-				const provider =
-					existing.provider && typeof existing.provider === "object"
-						? { ...existing.provider }
-						: {};
-				const openai =
-					provider.openai && typeof provider.openai === "object"
-						? { ...provider.openai }
-						: {};
+  let updatedText = text;
+  if (opts.uninstall) {
+    const filtered = existingList.filter((entry) => !isOurEntry(entry));
+    updatedText = updateJsoncField(updatedText, [listKey], filtered);
+    if (opts.dryRun) {
+      console.log(`[dry-run] Would remove ${PLUGIN_NAME} from ${listKey} in ${configPath}`);
+    } else {
+      await mkdir(configDir, { recursive: true });
+      await writeFile(configPath, updatedText, "utf8");
+      console.log(`Removed ${PLUGIN_NAME} from ${configPath}`);
+    }
 
-				const knownModelIds = await getKnownModelIds();
-				const existingModels =
-					openai.models && typeof openai.models === "object"
-						? { ...openai.models }
-						: {};
-				for (const modelId of knownModelIds) {
-					delete existingModels[modelId];
-				}
+    if (opts.uninstallAll) {
+      const targets = [
+        join(configDir, "openai-accounts.json"),
+        join(configDir, "openai-multi-auth.json"),
+        join(configDir, "openai-multi-auth-session-bindings.json"),
+        join(configDir, "chatgpt-agent-host-id.json"),
+        join(configDir, "cache", "chatgpt-quota-snapshots.json"),
+      ];
+      for (const target of targets) {
+        if (!existsSync(target)) continue;
+        if (opts.dryRun) {
+          console.log(`[dry-run] Would remove ${target}`);
+        } else {
+          await rm(target, { force: true });
+          console.log(`Removed ${target}`);
+        }
+      }
+    }
+    return;
+  }
 
-				if (Object.keys(existingModels).length > 0) {
-					openai.models = existingModels;
-				} else {
-					delete openai.models;
-				}
+  // Ensure schema key on brand-new files and NEVER touch provider.openai.models.
+  if (!existsSync(configPath) && !root.$schema) {
+    updatedText = updateJsoncField(updatedText, ["$schema"], "https://opencode.ai/config.json");
+  }
 
-				if (Object.keys(openai).length > 0) {
-					provider.openai = openai;
-				} else {
-					delete provider.openai;
-				}
+  const nextList = [...existingList.filter((entry) => !isOurEntry(entry)), buildPluginEntry()];
+  updatedText = updateJsoncField(updatedText, [listKey], nextList);
 
-				const updates = [];
-				if (pluginList.length > 0) {
-					updates.push({ path: ["plugin"], value: pluginList });
-				} else {
-					updates.push({ path: ["plugin"], value: undefined });
-				}
+  if (opts.dryRun) {
+    console.log(`[dry-run] Would write ${configPath}:\n${updatedText}`);
+    return;
+  }
 
-				if (Object.keys(provider).length > 0) {
-					updates.push({ path: ["provider"], value: provider });
-				} else {
-					updates.push({ path: ["provider"], value: undefined });
-				}
+  await mkdir(configDir, { recursive: true });
+  await writeFile(configPath, updatedText, "utf8");
+  console.log(`Configured ${PLUGIN_NAME} in ${configPath} (${listKey})`);
+  console.log("Model catalog left untouched — OpenCode's native Sign in with ChatGPT defaults are preserved.");
 
-				if (dryRun) {
-					log(`[dry-run] Would write ${configPath} (uninstall)`);
-				} else {
-					const nextContent = applyJsoncUpdates(content, updates);
-					await writeFile(configPath, nextContent, "utf-8");
-					log(`Updated ${configPath} (plugin removed)`);
-				}
-			} catch (error) {
-				log(`Warning: Could not parse existing config (${error}). Skipping config update.`);
-			}
-		}
+  if (!opts.skipCacheClear && existsSync(join(cacheDir, "node_modules", PLUGIN_NAME))) {
+    await rm(join(cacheDir, "node_modules", PLUGIN_NAME), { recursive: true, force: true });
+    console.log(`Cleared cached package at ${join(cacheDir, "node_modules", PLUGIN_NAME)}`);
+  }
 
-		await clearCache();
-		if (uninstallAll) {
-			await clearPluginArtifacts();
-		}
-
-		log("\nDone. Restart OpenCode.");
-		return;
-	}
-
-	const template = await readJson(templatePath);
-	template.plugin = [PLUGIN_NAME];
-
-	let nextConfig = template;
-	let nextContent = null;
-
-	if (configExists) {
-		const backupPath = await backupConfig(configPath);
-		log(`${dryRun ? "[dry-run] Would create backup" : "Backup created"}: ${backupPath}`);
-
-		try {
-			const { content, data } = await readJsonc(configPath);
-			const existing = data ?? {};
-			const merged = { ...existing };
-			merged.plugin = normalizePluginList(existing.plugin);
-			const provider =
-				existing.provider && typeof existing.provider === "object"
-					? { ...existing.provider }
-					: {};
-			provider.openai = mergeOpenAIConfig(provider.openai, template.provider.openai);
-			merged.provider = provider;
-			nextConfig = merged;
-
-			nextContent = applyJsoncUpdates(content, [
-				{ path: ["plugin"], value: merged.plugin },
-				{ path: ["provider", "openai"], value: merged.provider.openai },
-			]);
-		} catch (error) {
-			log(`Warning: Could not parse existing config (${error}). Replacing with template.`);
-			nextConfig = template;
-		}
-	} else {
-		log("No existing config found. Creating new global config.");
-	}
-
-	if (dryRun) {
-		log(`[dry-run] Would write ${configPath} using ${useLegacy ? "legacy" : "modern"} config`);
-	} else {
-		await mkdir(configDir, { recursive: true });
-		if (nextContent && configExists) {
-			await writeFile(configPath, nextContent, "utf-8");
-		} else {
-			await writeFile(configPath, formatJson(nextConfig), "utf-8");
-		}
-		log(`Wrote ${configPath} (${useLegacy ? "legacy" : "modern"} config)`);
-	}
-
-	await clearCache();
-
-	log("\nDone. Restart OpenCode to (re)install the plugin.");
-	log("Example: opencode");
-	if (useLegacy) {
-		log("Note: Legacy config requires OpenCode v1.0.209 or older.");
-	}
+  console.log("\nNext steps:");
+  console.log("  1. Restart OpenCode");
+  console.log("  2. Run /connect -> OpenAI -> Sign in with ChatGPT for each account");
+  console.log("  3. Run /chatgpt-status to inspect your pool (default: fill-first, 3% reserve)");
 }
 
-main().catch((error) => {
-	console.error(`Installer failed: ${error instanceof Error ? error.message : error}`);
-	process.exit(1);
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
 });

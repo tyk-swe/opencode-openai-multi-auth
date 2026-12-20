@@ -1,219 +1,164 @@
-![Image 1: opencode-openai-multi-auth](assets/readme-hero.svg)
+# opencode-openai-multi-auth (v6)
 
-[![npm version](https://img.shields.io/npm/v/opencode-openai-multi-auth.svg)](https://www.npmjs.com/package/opencode-openai-multi-auth)
-[![Tests](https://github.com/dkraemerwork/opencode-openai-multi-auth/actions/workflows/ci.yml/badge.svg)](https://github.com/dkraemerwork/opencode-openai-multi-auth/actions)
-[![npm downloads](https://img.shields.io/npm/dm/opencode-openai-multi-auth.svg)](https://www.npmjs.com/package/opencode-openai-multi-auth)
+**Multi-account "Sign in with ChatGPT" plugin for OpenCode V2 (with V1 compatibility).**
 
-# Multi-Account ChatGPT OAuth for OpenCode
+Updated to OpenCode's latest official **Sign in with ChatGPT** (`chatgpt-token-sharing` / `dynamic_agent_client` / `https://api.openai.com/v1`) flow, defaulting to **Fill-First leaving a 3% quota reserve**, with **zero coding-quality degradation**.
 
-**Use multiple ChatGPT Plus/Pro personal or organization accounts with OpenCode. Never hit rate limits again.**
-
-```
-┌────────────────────────────────────────────────────────────────┐
-│                                                                │
-│   Account 1 (rate limited) ──┐                                 │
-│   Account 2 (rate limited) ──┼──► Auto-rotate ──► Keep coding  │
-│   Account 3 (available) ─────┘                                 │
-│                                                                │
-└────────────────────────────────────────────────────────────────┘
-```
-
-## Why Multi-Account?
-
-| Problem | Solution |
-|---------|----------|
-| Hit ChatGPT rate limits while coding | Add multiple accounts, auto-rotate when limited |
-| Team members share one subscription | Each person adds their own account |
-| Different orgs have separate subscriptions | Use accounts from multiple organizations |
-| One account gets throttled | Seamlessly switch to next available account |
+> Forked from [`dkraemerwork/opencode-openai-multi-auth`](https://github.com/dkraemerwork/opencode-openai-multi-auth) and modernized for OpenCode V2 (`@opencode/plugin` v2.6+).
 
 ---
 
-## Quick Start
+## Why This Fork?
+
+- **Latest ChatGPT Sign-In harness protocol** — matches OpenCode's official `packages/core/src/plugin/provider/chatgpt.ts`:
+  - Dynamic per-account client registration (`dynamic_agent_client` + `agent_name_hint: "OpenCode"`)
+  - Ephemeral loopback callback (`127.0.0.1:0/auth/callback`) with pasted-redirect fallback
+  - Direct token-sharing scope (`chatgpt.tokens.use.direct`) and resource (`https://api.openai.com/v1`)
+  - Real RS256 JWKS ID-token verification (`jose`)
+  - Token revocation on removal and clean expired-client reconnect (`savedClientId` + `login_hint`)
+- **Zero coding-quality degradation** — behaves like standard OpenCode Sign in with ChatGPT, just multi-account:
+  - **No** system prompt rewriting or Codex CLI instruction injection
+  - **No** tool definition mangling
+  - **No** silent model downgrades
+  - **No** decompressing or altering `Content-Encoding: zstd` request bodies
+  - Preserves exact OpenCode session affinity headers (`session-id`, `thread-id`, `x-client-request-id`) for high prompt-cache hit rates
+  - Automatically passes API key / env-var OpenAI connections through untouched
+- **Fill-First (3% reserve) default** — drains one account down to 3% remaining quota while keeping session prompt-cache affinity warm, then smoothly switches to the next healthy account (keeping the final 3% as an emergency Tier-B reserve band when all other accounts are exhausted).
+- **Robust caching & reliability**:
+  - Bounded LRU + TTL + SWR cache with single-flight deduplication
+  - Cross-process file lock + atomic `0o600` persistence with merge-on-write
+  - Passive zero-latency SSE/JSON token usage & prompt-cache hit ratio metering
+  - Adaptive 5h quota calibration for opaque token-sharing accounts when limits are hit
+  - Circuit-broken legacy usage probing (never spams `wham/usage` on `chatgpt-token-sharing` tokens)
+  - Per-account unsupported-model TTL caching and transparent multi-account failover
+- **Polished UX (Server + TUI)**:
+  - `/chatgpt-status` (alias: `/codex-status`) — crisp Unicode quota bars, reserve/cooldown/reauth badges, 5h/7d cache hit ratios
+  - `/chatgpt-switch` — interactive account picker & cooldown reset
+  - `/chatgpt-strategy` — switch between `fill-first`, `sticky`, `hybrid`, `round-robin` and customize reserve %
+  - Debounced live toast notifications via OpenCode V2 RPC events
+
+---
+
+## Install (OpenCode V2)
+
+Add the plugin via OpenCode CLI:
 
 ```bash
-# Install
-npx -y opencode-openai-multi-auth@latest
+opencode plugin add github:tyk-swe/opencode-openai-multi-auth
+```
 
-# Add your first account
-opencode auth login
-# Select "ChatGPT Plus/Pro (Codex Subscription)"
+Or add it to `~/.config/opencode/opencode.jsonc`:
 
-# Add more accounts (optional but recommended)
-opencode auth login
-# Select "Add Another OpenAI Account"
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "github:tyk-swe/opencode-openai-multi-auth",
+      "options": {
+        "strategy": "fill-first",
+        "reserveQuotaPercent": 3
+      }
+    }
+  ]
+}
+```
 
-# Start coding - accounts rotate automatically on rate limits
-opencode run "write hello world to test.txt" --model=openai/gpt-5.2 --variant=medium
+Or run the included installer (never writes hardcoded model overrides):
+
+```bash
+node scripts/install-opencode-codex-auth.js
+# Options: --strategy fill-first --reserve 3 --v1 --dry-run --uninstall --all
 ```
 
 ---
 
-## How Multi-Account Works
+## Adding Multiple Accounts
 
-### Adding Accounts
+OpenCode V2 manages each Sign in with ChatGPT credential natively:
 
-```bash
-# First account
-opencode auth login
-# → Select "ChatGPT Plus/Pro (Codex Subscription)"
-# → Browser opens, login with ChatGPT
-# → Account saved
-
-# Second account (different email/org)
-opencode auth login
-# → Select "Add Another OpenAI Account"
-# → Login with different ChatGPT account
-# → Account added to rotation pool
-
-# Repeat for as many accounts as you have
-```
-
-### Automatic Rotation
-
-When you hit a rate limit:
-
-1. Plugin detects 429 (rate limited) response
-2. Marks current account as limited for that model
-3. Keeps the current session on the same account (no mid-turn hot-swap)
-4. Keeps that session/account binding; start a new session to switch accounts
-5. Shows toast notification for account usage and rate limit status
-
-Session bindings are persisted locally so the same `prompt_cache_key` stays on the same account even after plugin process restarts.
-
-### Account Selection Strategies
-
-| Strategy | Behavior | Best For |
-|----------|----------|----------|
-| `sticky` (default) | Stay with one account until rate limited | Single user, predictable usage |
-| `round-robin` | Rotate through accounts on each request | Distribute load evenly |
-| `hybrid` | Sticky within session, rotate across sessions | Multiple terminal sessions |
-
-Set via environment variable:
-```bash
-OPENCODE_OPENAI_STRATEGY=round-robin opencode run "task"
-```
-
-### Team Usage
-
-Each team member can add their own ChatGPT account:
-
-```bash
-# Developer 1 adds their account
-opencode auth login  # logs in as dev1@company.com
-
-# Developer 2 adds their account  
-opencode auth login  # → "Add Another OpenAI Account" → dev2@company.com
-
-# Developer 3 adds their account
-opencode auth login  # → "Add Another OpenAI Account" → dev3@company.com
-```
-
-All accounts are pooled - when one person's account is rate limited, the plugin uses the next available.
+1. Run `/connect` → **OpenAI** → **Sign in with ChatGPT** (Account 1)
+2. Run `/connect` → **OpenAI** → **Sign in with ChatGPT** again (Account 2)
+3. Repeat for as many accounts as you want — each account gets its own `dynamic_agent_client` registration and is automatically synced into the rotation pool.
 
 ---
 
-## Environment Variables
+## Commands & Tools
 
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `OPENCODE_OPENAI_QUIET=1` | Disable toast notifications | Off |
-| `OPENCODE_OPENAI_DEBUG=1` | Enable debug logging | Off |
-| `OPENCODE_OPENAI_STRATEGY` | Account selection strategy | `sticky` |
-| `OPENCODE_OPENAI_PID_OFFSET=1` | Offset account selection by PID | Off |
+| Command | Alias / Tool | Description |
+|---------|--------------|-------------|
+| `/chatgpt-status` | `/codex-status` | Show connected accounts, state badges, quota bars, and cache hit ratios |
+| `/chatgpt-switch` | `chatgpt-switch` | Switch active account interactively (or pass number, email, `reset`) |
+| `/chatgpt-strategy` | `chatgpt-strategy` | View/change strategy (`fill-first`, `sticky`, `hybrid`, `round-robin`) and reserve % |
 
----
+Example `/chatgpt-status` output:
 
-## Account Management
-
-### View Accounts
-```bash
-cat ~/.config/opencode/openai-accounts.json | jq '.accounts[] | {email, planType}'
-```
-
-### Remove All Accounts
-```bash
-rm ~/.config/opencode/openai-accounts.json
-```
-
-### Check Rate Limit Status
-```bash
-cat ~/.config/opencode/openai-accounts.json | jq '.accounts[] | {email, rateLimitResets}'
-```
-
-### Slash Commands (TUI)
 ```text
-/codex-status
+ChatGPT Multi-Account Pool
+Strategy: fill-first · 3% reserve
+Pool: 2/3 ready · 1 reserve · 78% cache hit (7d)
+
+1. ● ACTIVE  alice@example.com
+   Sign in with ChatGPT · OpenCode
+   Quota  ███████████████░░░ 82% left · resets 14:30
+   Usage  24 reqs (5h) · 81% cache hit (720.0k/890.0k in) · 42.3k out · 2 sessions
+
+2. ○ READY   bob@example.com
+   Sign in with ChatGPT · OpenCode
+   Quota  ██████████████████ 100% left
+   Usage  0 reqs (5h)
+
+3. ◐ RESERVE (≤3%)  carol@example.com
+   Sign in with ChatGPT · OpenCode
+   Quota  █░░░░░░░░░░░░░░░░░ 3% left · resets 16:00
+   Usage  61 reqs (5h) · 74% cache hit (1.4M/1.9M in) · 98.1k out
+
+Commands: /connect · /chatgpt-switch · /chatgpt-strategy
 ```
-Shows usage status for all configured accounts.
 
 ---
 
-## Models
+## Account Selection Strategies
 
-All GPT-5.2 and GPT-5.1 models with reasoning variants:
-
-- **gpt-5.2** (none/low/medium/high/xhigh)
-- **gpt-5.2-codex** (low/medium/high/xhigh)
-- **gpt-5.1-codex-max** (low/medium/high/xhigh)
-- **gpt-5.1-codex** (low/medium/high)
-- **gpt-5.1-codex-mini** (medium/high)
-- **gpt-5.1** (none/low/medium/high)
-
-Note: The model selector reflects what the ChatGPT OAuth backend advertises. API-only models (like gpt-5-mini/nano) may not appear until the backend exposes them.
+| Strategy | Behavior |
+|----------|----------|
+| **`fill-first`** (default) | Stays on session-bound/active account until remaining quota hits `≤ reserveQuotaPercent` (default **3%**). Drains partially used accounts first before touching fresh accounts. Only uses the final 1–3% reserve band if no other healthy account is available. |
+| `sticky` | Sticks to the active account until rate-limited or ≤ reserve%. |
+| `hybrid` | Sticky within a session, rotates across new sessions. |
+| `round-robin` | Rotates evenly across healthy accounts per request. |
 
 ---
 
-## Configuration
+## Configuration Precedence
 
-- **Modern** (OpenCode v1.0.210+): `config/opencode-modern.json`
-- **Legacy** (v1.0.209 and below): `config/opencode-legacy.json`
+1. **Environment variables**:
+   - `OPENCODE_OPENAI_STRATEGY` (`fill-first` | `sticky` | `round-robin` | `hybrid`)
+   - `OPENCODE_OPENAI_RESERVE_PERCENT` (`0`–`50`, default `3`)
+   - `OPENCODE_OPENAI_QUIET` (`1` / `true` to silence toasts)
+   - `OPENCODE_OPENAI_DEBUG` (`1` / `true` for verbose logs)
+   - `OPENCODE_OPENAI_PID_OFFSET` (`1` / `true` to spread initial account per PID)
+   - `OPENCODE_OPENAI_CONFIG` (custom JSON config path)
+2. **OpenCode V2 plugin options** (`options` object in `opencode.jsonc`)
+3. **Config file** (`~/.config/opencode/openai-multi-auth.json`)
+4. **Defaults**: `strategy: "fill-first"`, `reserveQuotaPercent: 3`
+
+---
+
+## OpenCode V1 Compatibility
+
+The package ships a dual default export (`setup` for V2, `server` for V1 `>=1.18.29`). V1 users also benefit from the updated `chatgpt-token-sharing` OAuth flow, `fill-first` (3% reserve), and zero-degradation forwarding.
+
+---
+
+## Development
 
 ```bash
-# Modern install
-npx -y opencode-openai-multi-auth@latest
-
-# Legacy install
-npx -y opencode-openai-multi-auth@latest --legacy
-
-# Uninstall
-npx -y opencode-openai-multi-auth@latest --uninstall
+npm install
+npm run typecheck
+npm run build
+npm test
 ```
 
----
+## License
 
-## Features
-
-- **Multi-account rotation** - Add unlimited ChatGPT accounts, auto-rotate on rate limits
-- **Per-model rate tracking** - Each model's limits tracked separately per account
-- **Toast notifications** - Visual feedback when accounts switch
-- **OAuth authentication** - Same secure flow as official Codex CLI
-- **22 model presets** - All GPT-5.2/5.1 variants pre-configured
-- **Automatic token refresh** - Never manually re-authenticate
-- **Multimodal support** - Image input enabled for all models
-
----
-
-## Documentation
-
-- [Getting Started](docs/getting-started.md)
-- [Configuration Guide](docs/configuration.md)
-- [Troubleshooting](docs/troubleshooting.md)
-- [Architecture](docs/development/ARCHITECTURE.md)
-
----
-
-## Credits
-
-**Maintained by [ZenysTX](https://x.com/zenysTX)**
-**Original implementation by [Numman Ali](https://x.com/nummanali)**
-**Inspired by [opencode-google-antigravity-auth](https://github.com/shekohex/opencode-google-antigravity-auth)**
-
-[![Twitter Follow](https://img.shields.io/twitter/follow/zenysTX?style=social)](https://x.com/zenysTX)
-[![Twitter Follow](https://img.shields.io/twitter/follow/nummanali?style=social)](https://x.com/nummanali)
-
----
-
-## Usage Notice
-
-This plugin is for **personal development use** with your own ChatGPT Plus/Pro subscriptions.
+MIT — originally created by `@zenysTx` / `dkraemerwork`, modernized for OpenCode V2 by `@tyk-swe`.
