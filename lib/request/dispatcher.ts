@@ -1,55 +1,31 @@
 /**
  * Zero-degradation multi-account request dispatcher.
  *
- * Guarantees:
- * - Request body bytes (including `Content-Encoding: zstd`) are forwarded verbatim,
- *   buffered ONCE only so retries/failovers send identical bytes.
- * - System prompts, developer instructions, tools, and reasoning options are NEVER modified.
- * - Requested `model` is NEVER silently downgraded to an older model.
- * - Session affinity (`session-id`) keeps prompt-cache hits warm across turns while
- *   automatically failing over to the next account when quota hits <= reserve% or errors occur.
+ * Buffers raw request bytes once so retries send byte-for-byte identical payloads
+ * (including `Content-Encoding: zstd`). Never alters prompts, tools, or models.
  */
 
 import {
   AUTH_INELIGIBLE_SHARING_CODES,
   HTTP_STATUS,
+  LOG_STAGES,
   NON_ACCOUNT_SHARING_CODES,
   USAGE_LIMIT_SHARING_CODES,
 } from "../constants.js";
-import type {
-  AccountManager,
-  ManagedAccount,
-  NativeTokenResolver,
-} from "../accounts/index.js";
+import type { AccountManager, ManagedAccount, NativeTokenResolver } from "../accounts/index.js";
+import { formatDurationShort } from "../format.js";
 import { logDebug, logRequest } from "../logger.js";
-import { LOG_STAGES } from "../constants.js";
 import { tapResponseUsage } from "../quota/sse-meter.js";
 import { parseRetryAfterMs, type QuotaTracker } from "../quota/tracker.js";
 import type { SessionBindingStore } from "../session-bindings.js";
 import { buildAccountHeaders, resolveTargetUrl } from "./fetch-helpers.js";
 
 export interface DispatchEvents {
-  onAccountSwitched?: (info: {
-    from: string;
-    to: string;
-    reason: string;
-    remainingPercent?: number | null;
-  }) => void;
-  onQuotaWarning?: (info: {
-    account: string;
-    remainingPercent: number;
-    reservePercent: number;
-  }) => void;
-  onRateLimited?: (info: {
-    account: string;
-    retryAfterMs: number;
-    switchedTo?: string;
-  }) => void;
+  onAccountSwitched?: (info: { from: string; to: string; reason: string; remainingPercent?: number | null }) => void;
+  onQuotaWarning?: (info: { account: string; remainingPercent: number; reservePercent: number }) => void;
+  onRateLimited?: (info: { account: string; retryAfterMs: number; switchedTo?: string }) => void;
   onReauthRequired?: (info: { account: string; message: string }) => void;
-  onPoolExhausted?: (info: {
-    totalAccounts: number;
-    earliestResetMs?: number | null;
-  }) => void;
+  onPoolExhausted?: (info: { totalAccounts: number; earliestResetMs?: number | null }) => void;
 }
 
 export interface DispatchRequestInput {
@@ -71,67 +47,65 @@ export interface DispatcherDeps {
   sessionBindings: SessionBindingStore;
 }
 
-function isBodylessMethod(method: string): boolean {
-  const m = method.toUpperCase();
-  return m === "GET" || m === "HEAD";
-}
+type ErrorAction =
+  | { kind: "passthrough" }
+  | { kind: "rate-limit"; resetAtMs?: number; retryHeaderMs?: number }
+  | { kind: "unauthorized" }
+  | { kind: "forbidden" }
+  | { kind: "model-unsupported" }
+  | { kind: "transient" };
 
-function extractModelUnsupported(status: number, bodyText: string): boolean {
-  if (status !== HTTP_STATUS.BAD_REQUEST && status !== HTTP_STATUS.NOT_FOUND) {
-    return false;
-  }
-  const lower = bodyText.toLowerCase();
-  return (
-    lower.includes("model is not supported") ||
-    lower.includes("not supported when using codex") ||
-    lower.includes("model_not_found") ||
-    lower.includes("does not exist or you do not have access")
-  );
-}
-
-function extractUsageLimitFromBody(bodyText: string): {
-  isUsageLimit: boolean;
-  resetAtMs?: number;
-} {
-  const lower = bodyText.toLowerCase();
-  const matched =
-    USAGE_LIMIT_SHARING_CODES.some((code) => lower.includes(code)) ||
-    /usage_limit_reached|usage_not_included|rate_limit_exceeded|usage limit/.test(lower);
-
-  if (!matched) return { isUsageLimit: false };
-
+function parseResetAtMs(bodyText: string): number | undefined {
   try {
-    const parsed = JSON.parse(bodyText) as {
+    const p = JSON.parse(bodyText) as {
       resets_at?: string | number;
       error?: { resets_at?: string | number; details?: { resets_at?: string | number } };
     };
-    const rawReset =
-      parsed?.error?.details?.resets_at ??
-      parsed?.error?.resets_at ??
-      parsed?.resets_at;
-    if (typeof rawReset === "number" && Number.isFinite(rawReset)) {
-      const ms = rawReset < 2_000_000_000 ? rawReset * 1000 : rawReset;
-      return { isUsageLimit: true, resetAtMs: ms };
-    }
-    if (typeof rawReset === "string") {
-      const ms = Date.parse(rawReset);
-      if (!Number.isNaN(ms)) return { isUsageLimit: true, resetAtMs: ms };
+    const raw = p?.error?.details?.resets_at ?? p?.error?.resets_at ?? p?.resets_at;
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw < 2_000_000_000 ? raw * 1000 : raw;
+    if (typeof raw === "string") {
+      const ms = Date.parse(raw);
+      return Number.isNaN(ms) ? undefined : ms;
     }
   } catch {
-    // Non-JSON body; still recognized as usage limit.
+    // Non-JSON body.
   }
-
-  return { isUsageLimit: true };
+  return undefined;
 }
 
-function formatDurationShort(ms: number): string {
-  const totalMinutes = Math.max(1, Math.ceil(ms / 60_000));
-  if (totalMinutes >= 60) {
-    const hours = Math.floor(totalMinutes / 60);
-    const mins = totalMinutes % 60;
-    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+function classifyError(status: number, bodyText: string, headers: Headers, model?: string): ErrorAction {
+  const lower = bodyText.toLowerCase();
+  if (NON_ACCOUNT_SHARING_CODES.some((code) => lower.includes(code))) return { kind: "passthrough" };
+
+  const isUsageLimit =
+    USAGE_LIMIT_SHARING_CODES.some((code) => lower.includes(code)) ||
+    /usage_limit_reached|usage_not_included|rate_limit_exceeded|usage limit/.test(lower);
+  if (status === HTTP_STATUS.TOO_MANY_REQUESTS || isUsageLimit) {
+    return {
+      kind: "rate-limit",
+      resetAtMs: parseResetAtMs(bodyText),
+      retryHeaderMs: parseRetryAfterMs(headers.get("retry-after") ?? undefined) ?? undefined,
+    };
   }
-  return `${totalMinutes}m`;
+  if (status === HTTP_STATUS.UNAUTHORIZED) return { kind: "unauthorized" };
+  if (status === HTTP_STATUS.FORBIDDEN || AUTH_INELIGIBLE_SHARING_CODES.some((c) => lower.includes(c))) {
+    return { kind: "forbidden" };
+  }
+  if (
+    model &&
+    (status === HTTP_STATUS.BAD_REQUEST || status === HTTP_STATUS.NOT_FOUND) &&
+    /model is not supported|not supported when using codex|model_not_found|does not exist or you do not have access/.test(lower)
+  ) {
+    return { kind: "model-unsupported" };
+  }
+  if (
+    status === HTTP_STATUS.BAD_GATEWAY ||
+    status === HTTP_STATUS.SERVICE_UNAVAILABLE ||
+    status === HTTP_STATUS.GATEWAY_TIMEOUT
+  ) {
+    return { kind: "transient" };
+  }
+  return { kind: "passthrough" };
 }
 
 export class RequestDispatcher {
@@ -139,69 +113,41 @@ export class RequestDispatcher {
 
   constructor(private readonly deps: DispatcherDeps) {}
 
-  private maybeEmitQuotaWarning(
-    account: ManagedAccount,
-    remainingPercent: number,
-    reservePercent: number,
-    events?: DispatchEvents,
-  ): void {
+  private maybeWarnQuota(account: ManagedAccount, events?: DispatchEvents): void {
+    const cfg = this.deps.accountManager.getConfig();
+    const rem = this.deps.quotaTracker.getEffectiveQuota(account.id).remainingPercent;
+    if (rem === null || rem > cfg.reserveQuotaPercent) return;
     const now = Date.now();
-    const last = this.quotaWarnedAt.get(account.id) ?? 0;
-    // Debounce warning per account to once every 2 minutes.
-    if (now - last < 120_000) return;
+    if (now - (this.quotaWarnedAt.get(account.id) ?? 0) < 120_000) return;
     this.quotaWarnedAt.set(account.id, now);
     events?.onQuotaWarning?.({
       account: this.deps.accountManager.formatLabel(account),
-      remainingPercent,
-      reservePercent,
+      remainingPercent: rem,
+      reservePercent: cfg.reserveQuotaPercent,
     });
   }
 
   private buildExhaustedResponse(
-    exhaustion: {
-      earliestResetAt: number | null;
-      needsReauthCount: number;
-      totalCount: number;
-    },
+    exhaustion: { earliestResetAt: number | null; needsReauthCount: number; totalCount: number },
     events?: DispatchEvents,
   ): Response {
-    const now = Date.now();
     const waitMs =
-      exhaustion.earliestResetAt && exhaustion.earliestResetAt > now
-        ? exhaustion.earliestResetAt - now
+      exhaustion.earliestResetAt && exhaustion.earliestResetAt > Date.now()
+        ? exhaustion.earliestResetAt - Date.now()
         : null;
+    events?.onPoolExhausted?.({ totalAccounts: exhaustion.totalCount, earliestResetMs: waitMs });
 
-    events?.onPoolExhausted?.({
-      totalAccounts: exhaustion.totalCount,
-      earliestResetMs: waitMs,
-    });
-
-    const parts: string[] = [
-      `All ${exhaustion.totalCount} connected ChatGPT account(s) are currently unavailable.`,
-    ];
-    if (waitMs !== null) {
-      parts.push(`Earliest reset in ${formatDurationShort(waitMs)}.`);
-    }
+    const parts = [`All ${exhaustion.totalCount} connected ChatGPT account(s) are currently unavailable.`];
+    if (waitMs !== null) parts.push(`Earliest reset in ${formatDurationShort(waitMs)}.`);
     if (exhaustion.needsReauthCount > 0) {
-      parts.push(
-        `${exhaustion.needsReauthCount} account(s) need re-authentication via /connect.`,
-      );
+      parts.push(`${exhaustion.needsReauthCount} account(s) need re-authentication via /connect.`);
     }
 
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-    };
-    if (waitMs !== null) {
-      headers["Retry-After"] = String(Math.max(1, Math.ceil(waitMs / 1000)));
-    }
-
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (waitMs !== null) headers["Retry-After"] = String(Math.max(1, Math.ceil(waitMs / 1000)));
     return new Response(
       JSON.stringify({
-        error: {
-          message: parts.join(" "),
-          type: "rate_limit_error",
-          code: "all_accounts_exhausted",
-        },
+        error: { message: parts.join(" "), type: "rate_limit_error", code: "all_accounts_exhausted" },
       }),
       { status: HTTP_STATUS.TOO_MANY_REQUESTS, headers },
     );
@@ -211,20 +157,16 @@ export class RequestDispatcher {
     const { accountManager, quotaTracker, sessionBindings } = this.deps;
     const fetchFn = input.fetchImpl ?? fetch;
     const sessionKey = input.affinityId || input.sessionId;
+    const initialBoundId = sessionKey ? sessionBindings.get(sessionKey) : undefined;
     const triedIds = new Set<string>();
     const refreshedIds = new Set<string>();
+    const bodyless = ["GET", "HEAD"].includes(input.method.toUpperCase());
 
-    const initialBoundId = sessionKey ? sessionBindings.get(sessionKey) : undefined;
     let previousAccount: ManagedAccount | null = null;
-    let lastExhaustion = {
-      earliestResetAt: null as number | null,
-      needsReauthCount: 0,
-      totalCount: accountManager.getAccountCount(),
-    };
     let lastErrorResponse: Response | null = null;
+    let lastExhaustion = { earliestResetAt: null as number | null, needsReauthCount: 0, totalCount: accountManager.getAccountCount() };
 
     const maxAttempts = Math.max(1, accountManager.getAccountCount() + 1);
-
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const selection = accountManager.selectBestAccount(
         (acc, now) => quotaTracker.getEffectiveQuota(acc.id, now),
@@ -237,48 +179,30 @@ export class RequestDispatcher {
       );
 
       if (!selection.account) {
-        if (selection.exhaustion) {
-          lastExhaustion = selection.exhaustion;
-        }
-        // If we captured a model-unsupported or server error from the last account,
-        // return it verbatim instead of masking it with a generic 429.
-        if (lastErrorResponse) {
-          return lastErrorResponse;
-        }
-        return this.buildExhaustedResponse(lastExhaustion, input.events);
+        if (selection.exhaustion) lastExhaustion = selection.exhaustion;
+        return lastErrorResponse ?? this.buildExhaustedResponse(lastExhaustion, input.events);
       }
 
       const account = selection.account;
       triedIds.add(account.id);
 
-      // Update session binding when selected (and notify on account switch).
-      if (sessionKey && initialBoundId && initialBoundId !== account.id && !previousAccount) {
-        const old = accountManager.getAccountById(initialBoundId);
-        if (old) {
-          input.events?.onAccountSwitched?.({
-            from: accountManager.formatLabel(old),
-            to: accountManager.formatLabel(account),
-            reason: selection.reason,
-            remainingPercent: quotaTracker.getEffectiveQuota(account.id).remainingPercent,
-          });
-        }
-      } else if (previousAccount && previousAccount.id !== account.id) {
+      const switchedFrom =
+        previousAccount && previousAccount.id !== account.id
+          ? previousAccount
+          : !previousAccount && sessionKey && initialBoundId && initialBoundId !== account.id
+            ? accountManager.getAccountById(initialBoundId)
+            : undefined;
+      if (switchedFrom) {
         input.events?.onAccountSwitched?.({
-          from: accountManager.formatLabel(previousAccount),
+          from: accountManager.formatLabel(switchedFrom),
           to: accountManager.formatLabel(account),
           reason: selection.reason,
           remainingPercent: quotaTracker.getEffectiveQuota(account.id).remainingPercent,
         });
       }
-      if (sessionKey) {
-        sessionBindings.set(sessionKey, account.id);
-      }
+      if (sessionKey) sessionBindings.set(sessionKey, account.id);
 
-      // Ensure token is valid (single-flight deduplicated).
-      const valid = await accountManager.ensureValidToken(account, {
-        nativeResolver: input.nativeResolver,
-      });
-      if (!valid || !account.access) {
+      if (!(await accountManager.ensureValidToken(account, { nativeResolver: input.nativeResolver })) || !account.access) {
         input.events?.onReauthRequired?.({
           account: accountManager.formatLabel(account),
           message: account.lastRefreshError ?? "Token refresh failed. Reconnect account.",
@@ -293,213 +217,88 @@ export class RequestDispatcher {
       } catch (err) {
         return new Response(
           JSON.stringify({
-            error: {
-              message: err instanceof Error ? err.message : "Invalid target URL",
-              type: "invalid_request_error",
-            },
+            error: { message: err instanceof Error ? err.message : "Invalid target URL", type: "invalid_request_error" },
           }),
-          {
-            status: HTTP_STATUS.BAD_REQUEST,
-            headers: { "Content-Type": "application/json" },
-          },
+          { status: HTTP_STATUS.BAD_REQUEST, headers: { "Content-Type": "application/json" } },
         );
       }
-
-      const headers = buildAccountHeaders(input.headers, {
-        accessToken: account.access,
-        authMode: account.authMode,
-        accountId: account.accountId,
-        sessionId: input.sessionId,
-        affinityId: input.affinityId ?? input.sessionId,
-      });
-
-      const body =
-        !isBodylessMethod(input.method) && input.bodyBytes
-          ? (input.bodyBytes as unknown as RequestInit["body"])
-          : undefined;
 
       let response: Response;
       try {
         response = await fetchFn(targetUrl, {
           method: input.method,
-          headers,
-          body,
+          headers: buildAccountHeaders(input.headers, {
+            accessToken: account.access,
+            authMode: account.authMode,
+            accountId: account.accountId,
+            sessionId: input.sessionId,
+            affinityId: input.affinityId ?? input.sessionId,
+          }),
+          body: !bodyless && input.bodyBytes ? (input.bodyBytes as unknown as RequestInit["body"]) : undefined,
         });
       } catch (err) {
-        accountManager.recordTransientFailure(
-          account,
-          err instanceof Error ? err.message : String(err),
-        );
-        logDebug("Request network error, attempting failover", {
-          account: accountManager.formatLabel(account),
-          error: err instanceof Error ? err.message : String(err),
-        });
+        accountManager.recordTransientFailure(account, err instanceof Error ? err.message : String(err));
+        logDebug("Request network error, failing over", { account: accountManager.formatLabel(account) });
         previousAccount = account;
         continue;
       }
 
-      // Always parse quota/rate-limit headers opportunistically.
-      quotaTracker.updateFromHeaders(account.id, response.headers, {
-        email: account.email,
-        plan: account.planType,
-      });
+      quotaTracker.updateFromHeaders(account.id, response.headers, { email: account.email, plan: account.planType });
+      logRequest(LOG_STAGES.RESPONSE, { status: response.status, accountId: account.id, model: input.model });
 
-      logRequest(LOG_STAGES.RESPONSE, {
-        status: response.status,
-        accountId: account.id,
-        authMode: account.authMode,
-        model: input.model,
-      });
-
-      // 2xx Success path — tap usage passively and return untouched!
       if (response.ok) {
         accountManager.recordSuccess(account);
-
-        const cfg = accountManager.getConfig();
-        const quota = quotaTracker.getEffectiveQuota(account.id);
-        if (
-          quota.remainingPercent !== null &&
-          quota.remainingPercent <= cfg.reserveQuotaPercent
-        ) {
-          this.maybeEmitQuotaWarning(
-            account,
-            quota.remainingPercent,
-            cfg.reserveQuotaPercent,
-            input.events,
-          );
-        }
-
-        return tapResponseUsage(response, (sample) => {
-          quotaTracker.recordTokenUsage(account.id, sample, {
-            email: account.email,
-            plan: account.planType,
-          });
-        });
-      }
-
-      // Clone error text for classification (only small error payloads).
-      const errorText = await response
-        .clone()
-        .text()
-        .catch(() => "");
-      const lowerError = errorText.toLowerCase();
-
-      // Non-account capability/route errors must NOT rotate across other accounts.
-      if (NON_ACCOUNT_SHARING_CODES.some((code) => lowerError.includes(code))) {
-        return response;
-      }
-
-      // 429 or usage-limit 404 / subscription_sharing_usage_limit_exceeded
-      const usageCheck = extractUsageLimitFromBody(errorText);
-      if (response.status === HTTP_STATUS.TOO_MANY_REQUESTS || usageCheck.isUsageLimit) {
-        const retryHeaderMs = parseRetryAfterMs(
-          response.headers.get("retry-after") ?? undefined,
+        this.maybeWarnQuota(account, input.events);
+        return tapResponseUsage(response, (sample) =>
+          quotaTracker.recordTokenUsage(account.id, sample, { email: account.email, plan: account.planType }),
         );
-        const resetAtMs = usageCheck.resetAtMs;
+      }
+
+      const errorText = await response.clone().text().catch(() => "");
+      const action = classifyError(response.status, errorText, response.headers, input.model);
+      if (action.kind === "passthrough") return response;
+
+      if (action.kind === "rate-limit") {
         const rawWaitMs =
-          retryHeaderMs ??
-          (resetAtMs && resetAtMs > Date.now() ? resetAtMs - Date.now() : undefined);
-
-        const appliedMs = accountManager.recordRateLimit(account, {
-          retryAfterMs: rawWaitMs,
+          action.retryHeaderMs ??
+          (action.resetAtMs && action.resetAtMs > Date.now() ? action.resetAtMs - Date.now() : undefined);
+        const retryAfterMs = accountManager.recordRateLimit(account, { retryAfterMs: rawWaitMs, model: input.model });
+        quotaTracker.recordQuotaExhaustion(account.id, { resetAt: action.resetAtMs, retryAfterMs });
+        const next = accountManager.selectBestAccount((a, now) => quotaTracker.getEffectiveQuota(a.id, now), {
           model: input.model,
+          excludeIds: triedIds,
         });
-        quotaTracker.recordQuotaExhaustion(account.id, {
-          resetAt: resetAtMs,
-          retryAfterMs: appliedMs,
-        });
-
-        // Peek next account so the toast can tell the user cleanly.
-        const nextPreview = accountManager.selectBestAccount(
-          (acc, now) => quotaTracker.getEffectiveQuota(acc.id, now),
-          {
-            model: input.model,
-            excludeIds: triedIds,
-          },
-        );
         input.events?.onRateLimited?.({
           account: accountManager.formatLabel(account),
-          retryAfterMs: appliedMs,
-          switchedTo: nextPreview.account
-            ? accountManager.formatLabel(nextPreview.account)
-            : undefined,
+          retryAfterMs,
+          switchedTo: next.account ? accountManager.formatLabel(next.account) : undefined,
         });
-
-        lastErrorResponse = response;
-        previousAccount = account;
-        continue;
-      }
-
-      // 401 Unauthorized -> try a single forced refresh on this account before failing over.
-      if (response.status === HTTP_STATUS.UNAUTHORIZED) {
+      } else if (action.kind === "unauthorized") {
         if (!refreshedIds.has(account.id)) {
           refreshedIds.add(account.id);
-          const refreshed = await accountManager.ensureValidToken(account, {
-            forceRefresh: true,
-            nativeResolver: input.nativeResolver,
-          });
-          if (refreshed && account.access) {
+          if (
+            (await accountManager.ensureValidToken(account, { forceRefresh: true, nativeResolver: input.nativeResolver })) &&
+            account.access
+          ) {
             triedIds.delete(account.id);
             continue;
           }
         }
-        accountManager.recordExpired(
-          account,
-          "Authentication rejected (401). Please reconnect this account.",
-        );
-        input.events?.onReauthRequired?.({
-          account: accountManager.formatLabel(account),
-          message: "Authentication rejected (401). Please reconnect this account.",
-        });
-        lastErrorResponse = response;
-        previousAccount = account;
-        continue;
-      }
-
-      // 403 / ineligible sharing codes -> mark account expired/unavailable and try next account.
-      if (
-        response.status === HTTP_STATUS.FORBIDDEN ||
-        AUTH_INELIGIBLE_SHARING_CODES.some((code) => lowerError.includes(code))
-      ) {
-        accountManager.recordExpired(
-          account,
-          `Account not eligible or forbidden (${response.status}). Check ChatGPT plan or reconnect.`,
-        );
-        input.events?.onReauthRequired?.({
-          account: accountManager.formatLabel(account),
-          message: `Account not eligible or forbidden (${response.status}).`,
-        });
-        lastErrorResponse = response;
-        previousAccount = account;
-        continue;
-      }
-
-      // Per-account model not supported -> remember for 30m and try other accounts.
-      // NEVER silently downgrade the requested model!
-      if (input.model && extractModelUnsupported(response.status, errorText)) {
+        const message = "Authentication rejected (401). Please reconnect this account.";
+        accountManager.recordExpired(account, message);
+        input.events?.onReauthRequired?.({ account: accountManager.formatLabel(account), message });
+      } else if (action.kind === "forbidden") {
+        const message = `Account not eligible or forbidden (${response.status}).`;
+        accountManager.recordExpired(account, `${message} Check ChatGPT plan or reconnect.`);
+        input.events?.onReauthRequired?.({ account: accountManager.formatLabel(account), message });
+      } else if (action.kind === "model-unsupported" && input.model) {
         accountManager.recordUnsupportedModel(account, input.model);
-        lastErrorResponse = response;
-        previousAccount = account;
-        continue;
+      } else {
+        accountManager.recordTransientFailure(account, `Upstream error ${response.status}`);
       }
 
-      // Transient upstream 502/503/504 -> fail over once to another healthy account.
-      if (
-        response.status === HTTP_STATUS.BAD_GATEWAY ||
-        response.status === HTTP_STATUS.SERVICE_UNAVAILABLE ||
-        response.status === HTTP_STATUS.GATEWAY_TIMEOUT
-      ) {
-        accountManager.recordTransientFailure(
-          account,
-          `Upstream error ${response.status}`,
-        );
-        lastErrorResponse = response;
-        previousAccount = account;
-        continue;
-      }
-
-      // Any other 4xx/5xx error (e.g., invalid request schema) -> return verbatim.
-      return response;
+      lastErrorResponse = response;
+      previousAccount = account;
     }
 
     return lastErrorResponse ?? this.buildExhaustedResponse(lastExhaustion, input.events);
