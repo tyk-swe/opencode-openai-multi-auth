@@ -29,7 +29,7 @@ import {
 import { ensureSecureFile, writeJsonSecure } from "../secure-file.js";
 
 const DEFAULT_HOST_ID_FILE = join(homedir(), ".config", "opencode", "chatgpt-agent-host-id.json");
-const DEFAULT_USER_AGENT = "opencode-openai-multi-auth/6.0.0";
+const DEFAULT_USER_AGENT = "opencode-openai-multi-auth/6.0.1";
 const TOKEN_TIMEOUT_MS = 15_000;
 const REVOKE_TIMEOUT_MS = 5_000;
 
@@ -197,6 +197,9 @@ export async function startEphemeralLoopbackServer(options: {
     rejectCb = reject;
   });
 
+  // The browser may finish before the host attaches its callback.
+  void callbackPromise.catch(() => {});
+
   const finish = (
     outcome:
       | { ok: true; code: string; clientId?: string; res?: ServerResponse }
@@ -240,11 +243,18 @@ export async function startEphemeralLoopbackServer(options: {
       res: pendingResponse,
     });
     pendingResponse = undefined;
+    server.close();
   }, options.timeoutMs ?? 5 * 60_000);
   timer.unref?.();
 
   const server: Server = createServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
     if (url.pathname !== "/auth/callback") {
       res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
       return;
@@ -253,6 +263,10 @@ export async function startEphemeralLoopbackServer(options: {
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state");
 
+    if (state !== options.state || (!errParam && !code)) {
+      sendHtml(res, 400, renderOAuthErrorPage("Invalid OAuth state or missing code.", provider));
+      return;
+    }
     if (errParam) {
       finish({
         ok: false,
@@ -263,16 +277,7 @@ export async function startEphemeralLoopbackServer(options: {
       });
       return;
     }
-    if (!code || state !== options.state) {
-      finish({
-        ok: false,
-        error: new Error(code ? "Invalid OAuth state" : "Missing authorization code"),
-        status: 400,
-        res,
-      });
-      return;
-    }
-    finish({ ok: true, code, clientId: url.searchParams.get("client_id") ?? undefined, res });
+    finish({ ok: true, code: code!, clientId: url.searchParams.get("client_id") ?? undefined, res });
   });
 
   await new Promise<void>((resolve, reject) => {

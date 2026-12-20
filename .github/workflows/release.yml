@@ -127,7 +127,9 @@ jobs:
           draft: false
           generate_release_notes: true
 
+      # The unscoped package belongs to upstream. Forks ship through GitHub.
       - name: Publish to npm
+        if: github.repository == 'dkraemerwork/opencode-openai-multi-auth'
         run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

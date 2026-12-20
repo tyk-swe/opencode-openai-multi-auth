@@ -6,7 +6,6 @@ import { AccountManager } from "../lib/accounts/manager.js";
 import { QuotaTracker } from "../lib/quota/tracker.js";
 import { RequestDispatcher } from "../lib/request/dispatcher.js";
 import { SessionBindingStore } from "../lib/session-bindings.js";
-import v2Plugin from "../index.js";
 
 describe("RequestDispatcher (zero-degradation failover)", () => {
   let tempDir: string;
@@ -250,127 +249,103 @@ describe("RequestDispatcher (zero-degradation failover)", () => {
     expect(switches[0].from).toBe("a1@example.com");
     expect(switches[0].to).toBe("a2@example.com");
   });
-});
+  const input = () => ({
+    url: "https://api.openai.com/v1/responses",
+    method: "POST",
+    model: "model-a",
+    headers: new Headers(),
+    sessionId: "s",
+  });
+  function addNative(...ids: string[]) {
+    accountManager.syncNativeConnections(ids.map((id) => ({
+      credentialId: id, label: id, access: id, authMode: "chatgpt-token-sharing",
+      expires: Date.now() + 3600_000,
+    })));
+  }
 
-describe("OpenCode V2 plugin setup()", () => {
-  const prevHome = process.env.HOME;
-  let tempHome: string;
-
-  beforeEach(() => {
-    tempHome = mkdtempSync(join(tmpdir(), "opencode-v2-plugin-test-"));
-    process.env.HOME = tempHome;
+  it("tries every account even when each of the first two needs a refresh", async () => {
+    addNative("a", "b", "c");
+    const calls: string[] = [];
+    const result = await dispatcher.dispatch({
+      ...input(),
+      nativeResolver: async (id) => ({ access: id + "-refreshed" }),
+      fetchImpl: async (_url, init) => {
+        const token = new Headers(init?.headers).get("authorization")!.slice(7);
+        calls.push(token);
+        return new Response("{}", { status: token === "c" ? 200 : 401 });
+      },
+    });
+    expect(calls).toEqual(["a", "a-refreshed", "b", "b-refreshed", "c"]);
+    expect(result.status).toBe(200);
+    expect(sessionBindings.get("s")).toBe("native:c");
   });
 
-  afterEach(() => {
-    process.env.HOME = prevHome;
-    rmSync(tempHome, { recursive: true, force: true });
-    vi.restoreAllMocks();
+  it("does not retry a rejected token when native resolution returns it unchanged", async () => {
+    addNative("a", "b");
+    const calls: string[] = [];
+    await dispatcher.dispatch({
+      ...input(),
+      nativeResolver: async (id) => ({ access: id }),
+      fetchImpl: async (_url, init) => {
+        calls.push(new Headers(init?.headers).get("authorization")!);
+        return new Response("{}", { status: calls.at(-1) === "Bearer a" ? 401 : 200 });
+      },
+    });
+    expect(calls).toEqual(["Bearer a", "Bearer b"]);
   });
 
-  it("registers hooks, tools, commands, RPC, leaves API key requests untouched, and cleans up", async () => {
-    const hooks = new Map<string, (event: Record<string, unknown>) => Promise<void> | void>();
-    const toolsAdded: string[] = [];
-    const commandsAdded: string[] = [];
-    let rpcHandlers: Record<string, (input: unknown) => Promise<unknown>> = {};
-    let rpcDisposed = false;
+  it("honors abort during fetch without retrying or binding a failed request", async () => {
+    addNative("a", "b");
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(async (_url, init) => {
+      expect(init.signal).toBe(controller.signal);
+      controller.abort();
+      throw controller.signal.reason;
+    });
+    await expect(dispatcher.dispatch({ ...input(), signal: controller.signal, fetchImpl })).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(accountManager.getAllAccounts()[0].consecutiveFailures).toBe(0);
+    expect(sessionBindings.get("s")).toBeUndefined();
+  });
 
-    const ctx = {
-      options: { strategy: "fill-first", reserveQuotaPercent: 3 },
-      integration: {
-        get: async () => ({
-          data: {
-            connections: [
-              {
-                type: "credential",
-                id: "cred_key",
-                label: "OpenAI API Key",
-                method: "key",
-              },
-            ],
-          },
-        }),
-        connection: {
-          active: async () => ({
-            type: "credential",
-            id: "cred_key",
-            label: "OpenAI API Key",
-            method: "key",
-          }),
-          resolve: async () => undefined,
-        },
-      },
-      credential: { activate: async () => {} },
-      session: {
-        hook: async (name: string, cb: (event: Record<string, unknown>) => Promise<void> | void) => {
-          hooks.set(name, cb);
-        },
-        get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID }),
-        synthetic: async () => {},
-      },
-      rpc: {
-        register: async (_def: unknown, handlers: typeof rpcHandlers) => {
-          rpcHandlers = handlers;
-          return {
-            dispose: async () => {
-              rpcDisposed = true;
-            },
-            events: { emit: async () => {} },
-          };
-        },
-      },
-      event: {
-        subscribe: async function* ({ signal }: { signal: AbortSignal }) {
-          await new Promise<void>((resolve) => {
-            signal.addEventListener("abort", () => resolve(), { once: true });
-          });
-        },
-      },
-      tool: {
-        transform: async (cb: (editor: { add: (t: { name: string }) => void }) => void) => {
-          cb({ add: (t) => toolsAdded.push(t.name) });
-        },
-      },
-      command: {
-        transform: async (cb: (editor: { add: (c: { name: string }) => void }) => void) => {
-          cb({ add: (c) => commandsAdded.push(c.name) });
-        },
-      },
+  it("does not turn a network failure into a quota error", async () => {
+    addNative("a");
+    await expect(dispatcher.dispatch({ ...input(), fetchImpl: async () => { throw new Error("offline"); } })).rejects.toThrow("offline");
+  });
+
+  it("preserves the round-robin order across failover and scopes throughput limits to the model", async () => {
+    addNative("a", "b", "c");
+    accountManager.setStrategy("round-robin");
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      calls.push(new Headers(init?.headers).get("authorization")!);
+      return calls.length === 1
+        ? new Response('{"error":{"code":"rate_limit_exceeded"}}', { status: 429, headers: { "retry-after": "60" } })
+        : new Response("{}");
     };
+    await dispatcher.dispatch({ ...input(), fetchImpl });
+    await dispatcher.dispatch({ ...input(), fetchImpl });
+    await dispatcher.dispatch({ ...input(), model: "model-b", fetchImpl });
+    expect(calls).toEqual(["Bearer a", "Bearer b", "Bearer c", "Bearer a"]);
+    expect(quotaTracker.getEffectiveQuota("native:a").remainingPercent).toBeNull();
+  });
 
-    const cleanup = await v2Plugin.setup(ctx as never);
+  it("does not route a native sign-in through a different backend", async () => {
+    addNative("a", "b");
+    accountManager.getAllAccounts()[0].authMode = "codex-legacy";
+    const fetchImpl = vi.fn(async () => new Response("{}"));
+    await dispatcher.dispatch({ ...input(), authMode: "chatgpt-token-sharing", fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledWith(input().url, expect.objectContaining({
+      headers: expect.any(Headers),
+    }));
+    expect(sessionBindings.get("s")).toBe("native:b");
+  });
 
-    expect(toolsAdded).toContain("chatgpt-status");
-    expect(toolsAdded).toContain("codex-status");
-    expect(toolsAdded).toContain("chatgpt-switch");
-    expect(toolsAdded).toContain("chatgpt-strategy");
-    expect(commandsAdded).toContain("chatgpt-status");
-    expect(commandsAdded).toContain("chatgpt-switch");
-    expect(commandsAdded).toContain("chatgpt-strategy");
-
-    // API key request passes straight through untouched.
-    const httpEvent: Record<string, unknown> = {
-      sessionID: "ses_api",
-      model: { id: "gpt-5.5" },
-      request: new Request("https://api.openai.com/v1/responses", {
-        method: "POST",
-        headers: { Authorization: "Bearer sk-test-key" },
-        body: "{}",
-      }),
-      response: undefined,
-    };
-    await hooks.get("http.request")!(httpEvent);
-    expect(httpEvent.response).toBeUndefined();
-
-    // RPC status reflects default fill-first 3% reserve.
-    const status = (await rpcHandlers.status({})) as {
-      strategy: string;
-      reserveQuotaPercent: number;
-    };
-    expect(status.strategy).toBe("fill-first");
-    expect(status.reserveQuotaPercent).toBe(3);
-
-    // Cleanup disposes RPC registration cleanly.
-    if (typeof cleanup === "function") await cleanup();
-    expect(rpcDisposed).toBe(true);
+  it("does not invalidate credentials for a generic 403", async () => {
+    addNative("a", "b");
+    const fetchImpl = vi.fn(async () => new Response("Forbidden", { status: 403 }));
+    expect((await dispatcher.dispatch({ ...input(), fetchImpl })).status).toBe(403);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(accountManager.getAllAccounts().some((a) => a.expired)).toBe(false);
   });
 });

@@ -1,7 +1,3 @@
-/**
- * Clean Unicode status renderer for `/chatgpt-status` (and `/codex-status`).
- */
-
 import type { AccountManager, ManagedAccount } from "../accounts/index.js";
 import { isAccountHealthyForModel } from "../accounts/selector.js";
 import { formatStateBadge, formatTokens } from "../format.js";
@@ -23,6 +19,7 @@ export interface AccountStatusView {
   limitingWindow: EffectiveQuota["limitingWindow"];
   resetAt: number | null;
   requests5h: number;
+  requests7d: number;
   inputTokens5h: number;
   cachedTokens5h: number;
   outputTokens5h: number;
@@ -94,6 +91,7 @@ function buildView(
     limitingWindow: quota.limitingWindow,
     resetAt: health.resetAt ?? quota.resetAt,
     requests5h: quota.usage.requests5h,
+    requests7d: quota.usage.requests7d,
     inputTokens5h: quota.usage.inputTokens5h,
     cachedTokens5h: quota.usage.cachedTokens5h,
     outputTokens5h: quota.usage.outputTokens5h,
@@ -128,7 +126,7 @@ export function buildPoolStatusSnapshot(
   if (accounts.length === 0) {
     lines.push("", "No ChatGPT accounts connected yet.", "Run `/connect` → OpenAI → Sign in with ChatGPT to add accounts.");
   } else {
-    const summary = [`${readyCount}/${accounts.length} ready`];
+    const summary = [`${readyCount}/${accounts.length} ready`, `${agg.requests7d} request${agg.requests7d === 1 ? "" : "s"} (7d)`];
     if (reserveCount > 0) summary.push(`${reserveCount} reserve`);
     if (cooldownCount > 0) summary.push(`${cooldownCount} cooling down`);
     if (reauthCount > 0) summary.push(`${reauthCount} reauth`);
@@ -148,7 +146,7 @@ export function buildPoolStatusSnapshot(
         lines.push(`   Quota  ${renderBar(null)} unknown (tracks on response/limit)`);
       }
 
-      const usage = [`${v.requests5h} reqs (5h)`];
+      const usage = [`${v.requests5h} req${v.requests5h === 1 ? "" : "s"} (5h) · ${v.requests7d} (7d)`];
       if (v.cacheHitRatio5h !== null) {
         usage.push(`${Math.round(v.cacheHitRatio5h * 100)}% cache hit (${formatTokens(v.cachedTokens5h)}/${formatTokens(v.inputTokens5h)} in)`);
       } else if (v.inputTokens5h > 0) {
@@ -158,7 +156,7 @@ export function buildPoolStatusSnapshot(
       if (v.activeSessions > 0) usage.push(`${v.activeSessions} session${v.activeSessions === 1 ? "" : "s"}`);
       lines.push(`   Usage  ${usage.join(" · ")}`, "");
     }
-    lines.push("Commands: /connect · /chatgpt-switch · /chatgpt-strategy");
+    lines.push("Switch or add an account in /connect → OpenAI.");
   }
 
   return {

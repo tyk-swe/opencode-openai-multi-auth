@@ -93,6 +93,23 @@ describe("QuotaTracker & SSE usage meter", () => {
     expect(est.remainingPercent).toBe(0);
   });
 
+  it("clears stale estimates and exhausted secondary counters on a manual reset", () => {
+    const now = Date.now();
+    tracker.recordTokenUsage("acc", { inputTokens: 70_000, cachedTokens: 0, outputTokens: 0, reasoningTokens: 0 });
+    tracker.recordQuotaExhaustion("acc", { now });
+    tracker.updateFromHeaders("acc", { "x-codex-secondary-used-percent": "100" });
+    tracker.clearCooldown("acc");
+    expect(tracker.getEffectiveQuota("acc").remainingPercent).toBeNull();
+    expect(tracker.getEffectiveQuota("acc").usage.requests5h).toBe(1);
+  });
+
+  it("does not lock an account forever when a zero counter has no reset time", () => {
+    const now = Date.now();
+    tracker.updateFromHeaders("acc", { "x-codex-primary-used-percent": "100" }, undefined, now);
+    expect(tracker.getEffectiveQuota("acc", now).remainingPercent).toBe(0);
+    expect(tracker.getEffectiveQuota("acc", now + 16 * 60_000).remainingPercent).toBeNull();
+  });
+
   it("never probes wham/usage for chatgpt-token-sharing and circuit-breaks legacy probes on 401", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response("unauthorized", { status: 401 }),

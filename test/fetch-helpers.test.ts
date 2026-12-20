@@ -14,6 +14,17 @@ describe("fetch-helpers (zero-degradation headers & routing)", () => {
     ).toBe("https://chatgpt.com/backend-api/codex/responses");
   });
 
+  it("only authorizes official HTTPS origins and correct path boundaries", () => {
+    for (const url of [
+      "https://proxy.example.invalid/v1/responses", "https://api.openai.com:8080/v1/responses",
+      "http://api.openai.com/v1/responses", "https://api.openai.com/v10/responses",
+      "https://chatgpt.com/backend-api/codex-alt/responses",
+    ]) {
+      expect(() => resolveTargetUrl(url, "chatgpt-token-sharing")).toThrow();
+      expect(() => resolveTargetUrl(url, "codex-legacy")).toThrow();
+    }
+  });
+
   it("preserves Content-Encoding: zstd, User-Agent, and sets OpenCode session headers", () => {
     const headers = buildAccountHeaders(
       {

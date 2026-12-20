@@ -136,6 +136,20 @@ describe("ChatGPT Sign-In OAuth (chatgpt-token-sharing)", () => {
     }
   });
 
+  it("keeps waiting when an unrelated browser callback arrives first", async () => {
+    const server = await startEphemeralLoopbackServer({ state: "expected" });
+    try {
+      const callback = server.waitForCallback();
+      for (const url of ["?error=access_denied&state=wrong", "?code=other&state=wrong", "?state=expected"]) {
+        expect((await fetch(server.redirectUri + url)).status).toBe(400);
+      }
+      server.submitRedirect("?code=issued&state=expected&client_id=client");
+      expect((await callback).code).toBe("issued");
+    } finally {
+      server.close();
+    }
+  });
+
   it("supports cancelled callback page on access_denied", async () => {
     const state = generateRandomToken(16);
     const loopback = await startEphemeralLoopbackServer({ state });

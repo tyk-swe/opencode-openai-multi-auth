@@ -11,67 +11,44 @@ import {
 } from "../constants.js";
 import type { AuthMode } from "../types.js";
 
-export function extractRequestUrl(input: Request | string | URL): string {
-  if (typeof input === "string") return input;
-  if (input instanceof URL) return input.toString();
-  return input.url;
-}
-
-/**
- * Validate that a legacy Codex backend URL points strictly to HTTPS `chatgpt.com`.
- */
-export function validateCodexBackendUrl(urlString: string): string {
-  const url = new URL(urlString);
-  if (url.protocol !== "https:" || !TRUSTED_LEGACY_CODEX_HOSTS.has(url.hostname)) {
-    throw new Error(`Untrusted legacy Codex backend URL: ${url.origin}`);
+export function extractModelFromBytes(
+  bytes: Uint8Array | undefined,
+  contentType: string | null,
+  contentEncoding: string | null,
+): string | undefined {
+  if (!bytes?.byteLength || bytes.byteLength > 2 * 1024 * 1024) return undefined;
+  if (contentEncoding && contentEncoding.toLowerCase() !== "identity") return undefined;
+  if (!contentType?.toLowerCase().includes("json")) return undefined;
+  try {
+    const model = (JSON.parse(new TextDecoder().decode(bytes)) as { model?: unknown })?.model;
+    return typeof model === "string" ? model : undefined;
+  } catch {
+    return undefined;
   }
-  return url.toString();
 }
 
-/**
- * Validate that a ChatGPT Sign-In API URL points strictly to HTTPS `api.openai.com`.
- */
-export function validateChatGPTApiUrl(urlString: string): string {
-  const url = new URL(urlString);
-  if (url.protocol !== "https:" || !TRUSTED_CHATGPT_API_HOSTS.has(url.hostname)) {
-    throw new Error(`Untrusted ChatGPT API URL: ${url.origin}`);
+/** Only route official API origins and paths. Custom bases belong to the host. */
+export function requestAuthMode(rawUrl: string): AuthMode | undefined {
+  const url = new URL(rawUrl);
+  if (url.protocol !== "https:" || url.port || url.username || url.password) return;
+  if (TRUSTED_CHATGPT_API_HOSTS.has(url.hostname) && /^\/v1(?:\/|$)/.test(url.pathname)) {
+    return "chatgpt-token-sharing";
   }
-  return url.toString();
+  if (TRUSTED_LEGACY_CODEX_HOSTS.has(url.hostname) && /^\/backend-api\/codex(?:\/|$)/.test(url.pathname)) {
+    return "codex-legacy";
+  }
 }
 
-/**
- * Resolve the target URL for a request based on the selected account's auth mode.
- * For `chatgpt-token-sharing`, keeps `https://api.openai.com/v1/...` untouched!
- * For `codex-legacy`, rewrites OpenAI API origins to `https://chatgpt.com/backend-api/codex/...`.
- */
 export function resolveTargetUrl(rawUrl: string, authMode: AuthMode): string {
-  const parsed = new URL(rawUrl);
-
-  if (authMode === "chatgpt-token-sharing") {
-    if (parsed.hostname === "api.openai.com") {
-      return parsed.toString();
-    }
-    // If a request was built against legacy Codex backend, map to /v1 for token sharing.
-    if (parsed.hostname === "chatgpt.com" && parsed.pathname.startsWith("/backend-api/codex")) {
-      const rest = parsed.pathname.slice("/backend-api/codex".length) || "/responses";
-      return `${CHATGPT_API_BASE_URL}${rest}${parsed.search}`;
-    }
-    return parsed.toString();
-  }
-
-  // Legacy Codex routing
-  if (parsed.hostname === "chatgpt.com") {
-    return validateCodexBackendUrl(parsed.toString());
-  }
-  if (parsed.hostname === "api.openai.com") {
-    const rest = parsed.pathname.startsWith("/v1/")
-      ? parsed.pathname.slice(3)
-      : parsed.pathname === "/v1"
-        ? "/responses"
-        : parsed.pathname;
-    return validateCodexBackendUrl(`${LEGACY_CODEX_BASE_URL}${rest}${parsed.search}`);
-  }
-  return parsed.toString();
+  const source = requestAuthMode(rawUrl);
+  if (!source) throw new Error("Unsupported OpenAI endpoint for account rotation.");
+  if (source === authMode) return rawUrl;
+  // Only the V1 adapter maps the host's API base to the selected backend.
+  const url = new URL(rawUrl);
+  const sharing = authMode === "chatgpt-token-sharing";
+  const base = sharing ? CHATGPT_API_BASE_URL : LEGACY_CODEX_BASE_URL;
+  const prefix = sharing ? "/backend-api/codex" : "/v1";
+  return base + (url.pathname.slice(prefix.length) || "/responses") + url.search;
 }
 
 /**

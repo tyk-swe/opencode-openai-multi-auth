@@ -28,7 +28,7 @@ describe("install script (OpenCode V2 default)", () => {
     expect(Array.isArray(parsed.plugins)).toBe(true);
     expect(parsed.plugins).toHaveLength(1);
     expect(parsed.plugins[0]).toEqual({
-      package: "github:tyk-swe/opencode-openai-multi-auth",
+      package: "github:tyk-swe/opencode-openai-multi-auth#main::path:lib",
       options: { strategy: "fill-first", reserveQuotaPercent: 3 },
     });
     expect(parsed.provider?.openai?.models).toBeUndefined();
@@ -41,7 +41,7 @@ describe("install script (OpenCode V2 default)", () => {
 
     const configPath = join(tempDir, "opencode.jsonc");
     let parsed = JSON.parse(readFileSync(configPath, "utf-8"));
-    expect(parsed.plugin).toEqual(["github:tyk-swe/opencode-openai-multi-auth"]);
+    expect(parsed.plugin).toEqual(["github:tyk-swe/opencode-openai-multi-auth#main::path:lib"]);
 
     execFileSync(process.execPath, [SCRIPT, "--v1", "--uninstall", "--no-cache-clear"], {
       env: { ...process.env, OPENCODE_CONFIG_DIR: tempDir },

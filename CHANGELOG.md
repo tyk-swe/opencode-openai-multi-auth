@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [6.0.1] - 2026-12-20
+
+- Move usage, strategy, reserve and cooldown settings to **ChatGPT Accounts** in `/connect` and `opencode auth login`. Use the native OpenAI picker to switch.
+- Remove the TUI companion, RPC, slash commands, toasts and model-facing account tools. This removes four plugin descriptions from OpenCode's developer message.
+- Keep OpenCode's original HTTP transport on the first attempt. Preserve compressed bodies, reasoning, tools and affinity headers across same-backend rotation.
+- Fix Git installation with the `#main::path:lib` package selector and eliminate runtime imports of optional SDKs.
+- Fix manual switching, per-model limits, refresh races, invalid OAuth callbacks, cancellation and session migration. Keep API keys and custom endpoints outside rotation.
+
 ## [6.0.0] - 2026-12-20
 
 ### Added

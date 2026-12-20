@@ -1,106 +1,12 @@
-# Test Suite
+# Verifying the plugin
 
-This directory contains the comprehensive test suite for the OpenAI Codex OAuth plugin.
+Run `npm ci`, `npm run typecheck`, `npm run build` and `npm test` in a clean checkout. The suites use temporary files, mock credentials and local HTTP servers. No personal sign-in is needed.
 
-## Test Structure
+The native integration tests construct a plugin context without tool, command, prompt, model, RPC or TUI registration APIs. They check the account form, API-key and custom-endpoint pass-through, switching inside one session, headers, and retry bodies. The dispatcher tests cover rate limiting, cancellation, unsupported models, multiple token refreshes and backend isolation. The account tests exercise two independent managers sharing one store.
 
-```
-test/
-├── README.md                      # This file
-├── auth.test.ts                   # OAuth authentication tests
-├── config.test.ts                 # Configuration parsing tests
-├── logger.test.ts                 # Logging functionality tests
-├── request-transformer.test.ts    # Request transformation tests
-└── response-handler.test.ts       # Response handling tests
-```
+## Release checks
 
-## Running Tests
-
-```bash
-# Run all tests once
-npm test
-
-# Watch mode (re-run on file changes)
-npm run test:watch
-
-# Visual test UI
-npm run test:ui
-
-# Generate coverage report
-npm run test:coverage
-```
-
-## Test Coverage
-
-### auth.test.ts (16 tests)
-Tests OAuth authentication functionality:
-- State generation and uniqueness
-- Authorization input parsing (URL, code#state, query string formats)
-- JWT decoding and payload extraction
-- Authorization flow creation with PKCE
-- URL parameter validation
-
-### config.test.ts (13 tests)
-Tests configuration parsing and merging:
-- Global configuration application
-- Per-model configuration overrides
-- Mixed configuration (global + per-model)
-- Default values and fallbacks
-- Reasoning effort normalization (minimal → low for codex)
-- Lightweight model detection (nano, mini)
-
-### request-transformer.test.ts (30 tests)
-Tests request body transformations:
-- Model name normalization (all variants → gpt-5 or gpt-5-codex)
-- Input filtering (removing stored conversation history)
-- Tool remap message injection
-- Reasoning configuration application
-- Text verbosity settings
-- Encrypted reasoning content inclusion
-- Unsupported parameter removal
-
-### response-handler.test.ts (10 tests)
-Tests SSE to JSON conversion:
-- Content-type header management
-- SSE stream parsing (response.done, response.completed)
-- Malformed JSON handling
-- Empty stream handling
-- Status preservation
-
-### logger.test.ts (5 tests)
-Tests logging functionality:
-- LOGGING_ENABLED constant
-- logRequest function parameter handling
-- Complex data structure support
-
-## Test Philosophy
-
-1. **Comprehensive Coverage**: Each module has extensive tests covering normal cases, edge cases, and error conditions
-2. **Fast Execution**: All tests run in < 250ms
-3. **No External Dependencies**: Tests use mocked data and don't make real API calls
-4. **Type Safety**: All tests are written in TypeScript with full type checking
-
-## CI/CD Integration
-
-Tests automatically run in GitHub Actions on:
-- Every push to main
-- Every pull request
-
-The CI workflow tests against multiple Node.js versions (18.x, 20.x, 22.x) to ensure compatibility.
-
-## Adding New Tests
-
-When adding new functionality:
-
-1. Create or update the relevant test file
-2. Follow the existing pattern using vitest's `describe` and `it` blocks
-3. Ensure tests are isolated and don't depend on external state
-4. Run `npm test` to verify all tests pass
-5. Run `npm run typecheck` to ensure TypeScript types are correct
-
-## Example Configurations
-
-See the `config/` directory for working configuration examples:
-- `minimal-opencode.json`: Simplest setup with defaults
-- `opencode-legacy.json`: Legacy complete example with all model variants
-- `opencode-modern.json`: Variant-based example for OpenCode v1.0.210+
+1. Run `npm pack` and install the resulting archive in an empty directory. Import `opencode-openai-multi-auth/server` with the V1 SDK alone and the V2 SDK alone. Both must work.
+2. In an isolated home directory install the Git package with OpenCode using the `::path:lib` selector. Run `opencode auth login chatgpt-accounts` and confirm that cancelling on the first screen creates no connection. Save a profile and verify that it leaves the OpenAI credentials unchanged.
+3. Use a local mock transport with synthetic OAuth accounts. Compare OpenCode's primary Responses request with the plugin enabled and disabled, using the same model, prompt, reasoning effort and workspace. Only normalize the session-specific cache key between independent sessions.
+4. Return a synthetic HTTP 429 on the first attempt, then a successful event stream with token usage. Compare the raw compressed bytes across attempts and verify that only the account credentials change. Check the streamed reply and account stats.

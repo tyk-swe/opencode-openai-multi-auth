@@ -1,12 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    {
-      "package": "github:tyk-swe/opencode-openai-multi-auth",
-      "options": {
-        "strategy": "fill-first",
-        "reserveQuotaPercent": 3
-      }
-    }
+    "github:tyk-swe/opencode-openai-multi-auth#main::path:lib"
   ]
 }

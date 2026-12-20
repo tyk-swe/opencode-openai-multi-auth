@@ -16,6 +16,7 @@ interface BindingEntry {
 
 interface PersistedSessionBindingsV2 {
   version: 2;
+  nativeSelection?: string;
   bindings: Record<string, BindingEntry>;
 }
 
@@ -39,10 +40,11 @@ export class SessionBindingStore {
   private readonly bindings = new Map<string, BindingEntry>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
+  private nativeSelection?: string;
 
   constructor(private readonly filePath = DEFAULT_SESSION_BINDINGS_FILE) {}
 
-  loadFromDisk(now = Date.now()): void {
+  loadFromDisk(now = Date.now(), accountIds?: readonly string[]): void {
     if (!existsSync(this.filePath)) return;
     ensureSecureFile(this.filePath);
 
@@ -53,6 +55,7 @@ export class SessionBindingStore {
       this.bindings.clear();
 
       if (raw?.version === 2 && raw.bindings && typeof raw.bindings === "object") {
+        this.nativeSelection = raw.nativeSelection;
         const entries = Object.entries(raw.bindings)
           .filter(
             ([, v]) =>
@@ -69,7 +72,8 @@ export class SessionBindingStore {
       } else if (raw?.version === 1 && raw.bindings && typeof raw.bindings === "object") {
         for (const [k, idx] of Object.entries(raw.bindings)) {
           if (typeof idx === "number" && Number.isInteger(idx) && idx >= 0) {
-            this.bindings.set(k, { accountId: String(idx), updatedAt: now });
+            const accountId = accountIds?.[idx];
+            if (accountId) this.bindings.set(k, { accountId, updatedAt: now });
           }
         }
       }
@@ -103,6 +107,7 @@ export class SessionBindingStore {
       }
       const data: PersistedSessionBindingsV2 = {
         version: 2,
+        nativeSelection: this.nativeSelection,
         bindings: obj,
       };
       writeJsonSecure(this.filePath, data);
@@ -133,6 +138,19 @@ export class SessionBindingStore {
     }
     this.bindings.set(sessionKey, { accountId, updatedAt: now });
     this.prune(now);
+    this.scheduleSave();
+  }
+
+  // An explicit choice in OpenCode must override an older session binding.
+  selectNative(credentialId: string): void {
+    if (this.nativeSelection === credentialId) return;
+    if (this.nativeSelection !== undefined) this.clear();
+    this.nativeSelection = credentialId;
+    this.scheduleSave();
+  }
+
+  clear(): void {
+    this.bindings.clear();
     this.scheduleSave();
   }
 

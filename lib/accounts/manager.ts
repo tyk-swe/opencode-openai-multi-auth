@@ -117,6 +117,7 @@ export class AccountManager {
   private config: MultiAccountConfig;
   private readonly accountsFile: string;
   private readonly lockPath: string;
+  private knownIds = new Set<string>();
   private readonly inflightRefreshes = new Map<string, Promise<boolean>>();
 
   constructor(config: Partial<MultiAccountConfig> = {}, options: { accountsFile?: string } = {}) {
@@ -159,6 +160,7 @@ export class AccountManager {
       if (raw?.version === 2 && Array.isArray(raw.accounts)) {
         this.hostId = raw.hostId;
         this.accounts = raw.accounts.map((acc, idx) => this.normalizeAccount(acc, idx));
+        this.knownIds = new Set(this.accounts.map((a) => a.id));
         this.reindex();
         this.activeAccountId =
           raw.activeAccountId && this.accounts.some((a) => a.id === raw.activeAccountId)
@@ -228,37 +230,40 @@ export class AccountManager {
   }
 
   async saveToDisk(): Promise<void> {
-    try {
-      await withFileLock(this.lockPath, async () => {
-        if (existsSync(this.accountsFile)) {
-          try {
-            const disk = JSON.parse(readFileSync(this.accountsFile, "utf-8")) as Partial<AccountsStorageV2>;
-            for (const d of disk?.version === 2 && Array.isArray(disk.accounts) ? disk.accounts : []) {
-              const m = this.accounts.find((a) => a.id === d.id);
-              if (
-                m?.source === "plugin-store" &&
-                d.expires &&
-                (!m.expires || d.expires > m.expires) &&
-                d.access &&
-                d.parts?.refreshToken
-              ) {
-                m.access = d.access;
-                m.parts.refreshToken = d.parts.refreshToken;
-                m.expires = d.expires;
-              }
+    await withFileLock(this.lockPath, () => {
+      if (existsSync(this.accountsFile)) {
+        // Never overwrite unreadable credentials or write around a busy lock.
+        const disk = JSON.parse(readFileSync(this.accountsFile, "utf-8")) as AccountsStorageV2 | LegacyStorageV1;
+        if (disk.version === 2 && Array.isArray(disk.accounts)) {
+          const diskIds = new Set(disk.accounts.map((a) => a.id));
+          this.accounts = this.accounts.filter((a) =>
+            a.source !== "plugin-store" || !this.knownIds.has(a.id) || diskIds.has(a.id),
+          );
+          for (const other of disk.accounts) {
+            if (other.source !== "plugin-store") continue;
+            const local = this.accounts.find((a) => a.id === other.id);
+            if (!local && !this.knownIds.has(other.id)) {
+              this.accounts.push(this.normalizeAccount(other, this.accounts.length));
+            } else if (local?.source === "plugin-store" && other.expires &&
+                (!local.expires || other.expires > local.expires) && other.access && other.parts?.refreshToken) {
+              local.access = other.access;
+              local.parts.refreshToken = other.parts.refreshToken;
+              local.expires = other.expires;
+              local.expired = other.expired;
             }
-            for (const id of Array.isArray(disk.expiredClientIds) ? disk.expiredClientIds : []) {
-              if (!this.accounts.some((a) => a.clientId === id && !a.expired)) this.expiredClientIds.add(id);
-            }
-          } catch {
-            // Ignore unreadable disk state during merge.
           }
+          for (const id of disk.expiredClientIds ?? []) {
+            if (!this.accounts.some((a) => a.clientId === id && !a.expired)) this.expiredClientIds.add(id);
+          }
+          this.reindex();
+          this.activeAccountId = this.getActiveAccount()?.id;
+        } else if (disk.version !== 1 || !Array.isArray(disk.accounts)) {
+          throw new Error("Unsupported ChatGPT account file format");
         }
-        writeJsonSecure(this.accountsFile, this.buildStoragePayload());
-      });
-    } catch {
+      }
       writeJsonSecure(this.accountsFile, this.buildStoragePayload());
-    }
+      this.knownIds = new Set(this.accounts.map((a) => a.id));
+    });
   }
 
   async importFromOpenCodeAuth(authFilePath = OPENCODE_LEGACY_AUTH_FILE): Promise<void> {
@@ -311,6 +316,7 @@ export class AccountManager {
           ? this.accounts.find(
               (a) =>
                 a.source === "plugin-store" &&
+                !a.clientId &&
                 a.authMode === conn.authMode &&
                 a.email?.toLowerCase() === conn.email!.toLowerCase(),
             )
@@ -336,9 +342,11 @@ export class AccountManager {
         if (conn.email) existing.email = conn.email;
         if (conn.accountId) existing.accountId = conn.accountId;
         if (conn.scopes?.length) existing.scopes = conn.scopes;
-        if (conn.access) existing.access = conn.access;
+        const rejected = existing.expired && existing.lastRefreshError && conn.access === existing.access;
+        existing.access = conn.access;
         if (conn.expires) existing.expires = conn.expires;
-        if (conn.needsAuth !== undefined) existing.expired = conn.needsAuth;
+        if (conn.needsAuth !== undefined) existing.expired = conn.needsAuth || Boolean(rejected);
+        if (!existing.expired) existing.lastRefreshError = undefined;
         const after = JSON.stringify([
           existing.source,
           existing.nativeCredentialId,
@@ -418,7 +426,7 @@ export class AccountManager {
     const existing = this.accounts.find(
       (a) =>
         (input.clientId && a.clientId === input.clientId) ||
-        (input.subject && a.subject === input.subject && a.authMode === input.authMode) ||
+        (!input.clientId && input.subject && a.subject === input.subject && a.authMode === input.authMode) ||
         (userId && a.userId === userId && a.accountId === accountId) ||
         (input.refreshToken && a.parts.refreshToken === input.refreshToken),
     );
@@ -541,6 +549,7 @@ export class AccountManager {
     const match = this.accounts.find((a) => a.id === accountId);
     if (!match) return false;
     this.activeAccountId = match.id;
+    this.roundRobinCursor = match.index;
     match.lastUsed = Date.now();
     return true;
   }
@@ -568,6 +577,7 @@ export class AccountManager {
     quotaLookup: QuotaLookup,
     context: {
       sessionBoundAccountId?: string;
+      authMode?: AuthMode;
       model?: string;
       excludeIds?: ReadonlySet<string>;
       isNewSession?: boolean;
@@ -577,7 +587,7 @@ export class AccountManager {
     this.ensureStrategyInitialized();
     const now = context.now ?? Date.now();
     const result = selectAccount(
-      this.accounts,
+      context.authMode ? this.accounts.filter((a) => a.authMode === context.authMode) : this.accounts,
       quotaLookup,
       {
         accountSelectionStrategy: this.config.accountSelectionStrategy,
@@ -776,15 +786,19 @@ export class AccountManager {
     const promise = (async () => {
       try {
         if (account.source === "opencode-native") return await this.resolveNativeToken(account, options.nativeResolver);
-        if (!options.forceRefresh && this.tryLoadFreshFromDisk(account)) return true;
-        return await this.refreshPluginToken(account);
+        // Refresh tokens rotate. Serialize redemption, then re-read the result
+        // in case another OpenCode process already refreshed the same account.
+        const suffix = createHash("sha256").update(account.id).digest("hex").slice(0, 20);
+        return await withFileLock(this.lockPath + ".refresh-" + suffix, async () => {
+          const rejected = account.access;
+          if (this.tryLoadFreshFromDisk(account) && (!options.forceRefresh || account.access !== rejected)) return true;
+          return this.refreshPluginToken(account);
+        }, { timeoutMs: 30_000, staleMs: 45_000 });
       } catch (err) {
         this.recordTransientFailure(account, err instanceof Error ? err.message : String(err));
         return false;
-      } finally {
-        this.inflightRefreshes.delete(account.id);
       }
-    })();
+    })().finally(() => this.inflightRefreshes.delete(account.id));
 
     this.inflightRefreshes.set(account.id, promise);
     return promise;

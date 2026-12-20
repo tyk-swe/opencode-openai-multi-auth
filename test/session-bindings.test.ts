@@ -41,8 +41,8 @@ describe("SessionBindingStore (V2 LRU + V1 migration)", () => {
       JSON.stringify({ version: 1, bindings: { ses_old: 1 } }),
     );
     const store = new SessionBindingStore(filePath);
-    store.loadFromDisk();
-    expect(store.get("ses_old")).toBe("1");
+    store.loadFromDisk(Date.now(), ["acct:a", "acct:b"]);
+    expect(store.get("ses_old")).toBe("acct:b");
     store.dispose();
   });
 });

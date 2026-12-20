@@ -129,7 +129,7 @@ export function parseRetryAfterMs(raw: string | undefined, now = Date.now()): nu
 
 const clampPct = (v: number): number => Math.max(0, Math.min(100, Math.round(v * 100) / 100));
 const toMs = (v: number | null): number =>
-  v === null || !Number.isFinite(v) || v <= 0 ? 0 : Math.round(v < 2_000_000_000 ? v * 1000 : v);
+  v === null || !Number.isFinite(v) || v <= 0 ? 0 : Math.round(v < 1_000_000_000_000 ? v * 1000 : v);
 const isActive = (resetAt: number, now: number): boolean => resetAt <= 0 || resetAt > now;
 
 const header = (bag: HeaderBag, name: string): string | undefined => {
@@ -426,7 +426,7 @@ export class QuotaTracker {
 
   recordQuotaExhaustion(
     accountKey: string,
-    options: { resetAt?: number; retryAfterMs?: number; now?: number } = {},
+    options: { resetAt?: number; retryAfterMs?: number; now?: number; calibrate?: boolean } = {},
   ): void {
     const now = options.now ?? Date.now();
     const snap = this.getOrCreate(accountKey);
@@ -436,7 +436,7 @@ export class QuotaTracker {
         : now + (options.retryAfterMs && options.retryAfterMs > 0 ? options.retryAfterMs : 15 * 60_000);
 
     const { weightedTokens5h } = summarizeEvents(snap.events, now);
-    if (weightedTokens5h >= CALIBRATION_MIN_WEIGHTED) {
+    if (options.calibrate !== false && weightedTokens5h >= CALIBRATION_MIN_WEIGHTED) {
       snap.calibrated5hLimit = snap.calibrated5hLimit
         ? Math.round(snap.calibrated5hLimit * 0.4 + weightedTokens5h * 0.6)
         : weightedTokens5h;
@@ -457,6 +457,8 @@ export class QuotaTracker {
     const snap = this.snapshots.get(accountKey);
     if (!snap) return;
     if (snap.primary?.remainingPercent === 0) snap.primary = null;
+    if (snap.secondary?.remainingPercent === 0) snap.secondary = null;
+    snap.calibrated5hLimit = undefined;
     snap.rateLimitTokens = null;
     snap.rateLimitRequests = null;
     snap.updatedAt = now;
@@ -492,7 +494,7 @@ export class QuotaTracker {
     }> = [];
 
     const pushWin = (w: QuotaWindow | null, window: "primary" | "secondary") => {
-      if (w && isActive(w.resetAt, now)) {
+      if (w && isActive(w.resetAt, now) && (w.resetAt > 0 || now - snap.updatedAt <= STALENESS_TTL_MS)) {
         candidates.push({
           remainingPercent: clampPct(w.remainingPercent),
           resetAt: w.resetAt > 0 ? w.resetAt : null,
@@ -502,7 +504,7 @@ export class QuotaTracker {
       }
     };
     const pushCounter = (c: RateLimitCounter | null, window: "tokens" | "requests") => {
-      if (c && isActive(c.resetAt, now)) {
+      if (c && isActive(c.resetAt, now) && (c.resetAt > 0 || now - snap.updatedAt <= STALENESS_TTL_MS)) {
         candidates.push({
           remainingPercent: clampPct(c.remainingPercent),
           resetAt: c.resetAt > 0 ? c.resetAt : null,

@@ -92,6 +92,58 @@ describe("AccountManager (V2 storage, single-flight refresh, native sync)", () =
     expect(account.parts.refreshToken).toBe("fresh_refresh");
   });
 
+  it("serializes rotating refresh tokens between independent managers", async () => {
+    const a = new AccountManager({}, { accountsFile });
+    const b = new AccountManager({}, { accountsFile });
+    const first = await a.addAccount({
+      authMode: "chatgpt-token-sharing", clientId: "one", refreshToken: "r1", accessToken: "a1", expires: 1,
+    });
+    await b.loadFromDisk();
+    const second = b.getActiveAccount()!;
+    const refresh = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return Response.json({ access_token: "a2", refresh_token: "r2", expires_in: 3600 });
+    });
+    expect(await Promise.all([a.ensureValidToken(first), b.ensureValidToken(second)])).toEqual([true, true]);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(first.access).toBe("a2");
+    expect(second.parts.refreshToken).toBe("r2");
+    await b.ensureValidToken(second, { forceRefresh: true });
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not lose concurrent additions or restore a removed account", async () => {
+    const a = new AccountManager({}, { accountsFile });
+    const b = new AccountManager({}, { accountsFile });
+    const one = await a.addAccount({ authMode: "codex-legacy", refreshToken: "first" });
+    await b.addAccount({ authMode: "codex-legacy", refreshToken: "second" });
+    await a.saveToDisk();
+    expect(a.getAccountCount()).toBe(2);
+    await a.removeAndRevokeAccount(one.id);
+    await b.saveToDisk();
+    expect(b.getAccountCount()).toBe(1);
+    expect(b.getActiveAccount()?.parts.refreshToken).toBe("second");
+  });
+
+  it("keeps different client registrations separate for the same user", async () => {
+    const mgr = new AccountManager({}, { accountsFile });
+    for (const clientId of ["one", "two"]) {
+      await mgr.addAccount({ authMode: "chatgpt-token-sharing", clientId, subject: "same", refreshToken: clientId });
+    }
+    expect(mgr.getAccountCount()).toBe(2);
+  });
+
+  it("keeps an invalid credential out of rotation until the native token changes", () => {
+    const mgr = new AccountManager({}, { accountsFile });
+    const c = { credentialId: "1", authMode: "chatgpt-token-sharing" as const, label: "test", access: "old", needsAuth: false };
+    mgr.syncNativeConnections([c]);
+    mgr.recordExpired(mgr.getActiveAccount()!, "rejected");
+    mgr.syncNativeConnections([c]);
+    expect(mgr.getActiveAccount()?.expired).toBe(true);
+    mgr.syncNativeConnections([{ ...c, access: "new" }]);
+    expect(mgr.getActiveAccount()?.expired).toBe(false);
+  });
+
   it("syncs native OpenCode connections without writing refresh tokens to disk", async () => {
     const mgr = new AccountManager({}, { accountsFile });
     const changed = mgr.syncNativeConnections([

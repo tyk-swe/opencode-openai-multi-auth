@@ -16,9 +16,9 @@ We provide security updates for the latest version of the plugin.
 This plugin handles sensitive OAuth tokens. To protect your security:
 
 ✅ **What we do:**
-- Store tokens securely via opencode's credential management
+- Use OpenCode's native credentials on V2. V1 stores tokens locally in `~/.config/opencode/openai-accounts.json` with mode `0600`.
 - Use PKCE-secured OAuth 2.0 flows
-- Never transmit tokens to third parties
+- Restrict rotation to official OpenAI and ChatGPT HTTPS endpoints. Configured proxies remain under OpenCode’s control.
 - Implement automatic token refresh
 - Use industry-standard authentication practices
 
@@ -72,7 +72,7 @@ The following are **not** security vulnerabilities:
 ### Third-Party Dependencies
 
 This plugin minimizes dependencies for security:
-- **Only dependency:** `@openauthjs/openauth` (for OAuth handling)
+- `jose` verifies ID tokens. The checkout installer uses `jsonc-parser` to update configuration.
 - Regular dependency updates for security patches
 - No telemetry or analytics dependencies
 

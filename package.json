@@ -1,7 +1,7 @@
 {
   "name": "opencode-openai-multi-auth",
-  "version": "6.0.0",
-  "description": "Multi-account Sign in with ChatGPT plugin for OpenCode (V2 + V1) with fill-first 3% reserve rotation, prompt-cache affinity, and zero coding-quality degradation",
+  "version": "6.0.1",
+  "description": "Multi-account Sign in with ChatGPT for OpenCode, with native account controls and fill-first rotation",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "type": "module",
@@ -13,14 +13,6 @@
     "./server": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    },
-    "./tui": {
-      "types": "./dist/tui.d.ts",
-      "import": "./dist/tui.js"
-    },
-    "./rpc": {
-      "types": "./dist/rpc.d.ts",
-      "import": "./dist/rpc.js"
     }
   },
   "license": "MIT",
@@ -48,18 +40,19 @@
   },
   "scripts": {
     "build": "tsc",
-    "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:ui": "vitest --ui",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "prepare": "npm run build"
   },
   "bin": {
     "opencode-openai-multi-auth": "./scripts/install-opencode-codex-auth.js"
   },
   "files": [
-    "dist/",
+    "dist/index.*",
+    "dist/lib/",
     "assets/",
     "config/",
     "scripts/",
@@ -70,7 +63,7 @@
     "node": ">=20.0.0"
   },
   "peerDependencies": {
-    "@opencode/plugin": "^2.0.27 || ^0.0.0-dev",
+    "@opencode/plugin": "^2.6.0",
     "@opencode-ai/plugin": "^1.18.0"
   },
   "peerDependenciesMeta": {

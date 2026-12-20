@@ -19,7 +19,7 @@ import { homedir } from "node:os";
 import { parse, modify, applyEdits, printParseErrorCode } from "jsonc-parser";
 
 const PLUGIN_NAME = "opencode-openai-multi-auth";
-const DEFAULT_SPEC = "github:tyk-swe/opencode-openai-multi-auth";
+const DEFAULT_SPEC = "github:tyk-swe/opencode-openai-multi-auth#main::path:lib";
 const VALID_STRATEGIES = new Set(["fill-first", "sticky", "round-robin", "hybrid"]);
 
 function parseArgs(argv) {
@@ -83,7 +83,7 @@ if (opts.help) {
       "Options:\n" +
       "  --strategy <name>   fill-first (default), sticky, round-robin, hybrid\n" +
       "  --reserve <percent> Quota % to leave before switching (default 3, 0-50)\n" +
-      "  --package <spec>    Plugin package/git spec (default github:tyk-swe/opencode-openai-multi-auth)\n" +
+      "  --package <spec>    Plugin package/git spec (default github:tyk-swe/opencode-openai-multi-auth#main::path:lib)\n" +
       "  --v1                Write legacy V1 `plugin` array instead of V2 `plugins`\n" +
       "  --uninstall         Remove plugin entry from global OpenCode config\n" +
       "  --all               With --uninstall, also remove saved accounts, bindings, and cache\n" +
@@ -232,7 +232,9 @@ async function main() {
   console.log("\nNext steps:");
   console.log("  1. Restart OpenCode");
   console.log("  2. Run /connect -> OpenAI -> Sign in with ChatGPT for each account");
-  console.log("  3. Run /chatgpt-status to inspect your pool (default: fill-first, 3% reserve)");
+  console.log(opts.useV1
+    ? "  3. Use OpenAI login → Use a saved ChatGPT account for usage and rotation"
+    : "  3. Run opencode auth login chatgpt-accounts to inspect your pool or configure rotation");
 }
 
 main().catch((err) => {
